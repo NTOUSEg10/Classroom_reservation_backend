@@ -110,7 +110,15 @@ def create_app(
                 max_connections=100, max_keepalive_connections=20
             ),
         )
-        task = None
+        tasks = []
+        if settings.enable_notification_worker and app.state.pool:
+            from notification_worker.overdue import run_overdue_reminders
+
+            tasks.append(
+                asyncio.create_task(
+                    run_overdue_reminders(app.state.pool, clock=clock)
+                )
+            )
         if (
             settings.push_dispatch_enabled
             and settings.enable_notification_worker
@@ -118,21 +126,24 @@ def create_app(
         ):
             from notification_worker.worker import run_worker
 
-            task = asyncio.create_task(
-                run_worker(
-                    app.state.pool,
-                    settings.supabase_url.rstrip("/")
-                    + "/functions/v1/dispatch-push",
-                    settings.dispatch_secret,
-                    settings.supabase_service_key,
-                    clock=clock,
+            tasks.append(
+                asyncio.create_task(
+                    run_worker(
+                        app.state.pool,
+                        settings.supabase_url.rstrip("/")
+                        + "/functions/v1/dispatch-push",
+                        settings.dispatch_secret,
+                        settings.supabase_service_key,
+                        clock=clock,
+                    )
                 )
             )
         try:
             yield
         finally:
-            if task:
+            for task in tasks:
                 task.cancel()
+            for task in tasks:
                 with suppress(asyncio.CancelledError):
                     await task
             await app.state.http_client.aclose()
