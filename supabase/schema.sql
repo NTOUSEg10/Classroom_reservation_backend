@@ -56,7 +56,7 @@ CREATE TABLE public.reservations (
   room_id uuid NOT NULL REFERENCES public.rooms(id),
   starts_at timestamptz NOT NULL,
   ends_at timestamptz NOT NULL,
-  purpose text NOT NULL CHECK (length(purpose) BETWEEN 2 AND 500),
+  purpose text NOT NULL CHECK (length(purpose) BETWEEN 1 AND 500),
   attendees integer NOT NULL CHECK (attendees > 0),
   mode text NOT NULL CHECK (mode IN ('immediate','scheduled')),
   status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','cancelled','checked_out','completed')),
