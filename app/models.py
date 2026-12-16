@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 Status = Literal[
     "pending", "approved", "rejected", "cancelled", "checked_out", "completed"
 ]
+Role = Literal["borrower", "admin"]
 
 
 class Input(BaseModel):

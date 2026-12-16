@@ -145,11 +145,11 @@ Prefix `/api`；JSON UTF-8；UUID；時間 ISO8601 必須附 timezone。驗證�
 | GET /rooms/availability         | `start,end,building?,capacity?,equipment?` → `{items:[Room + available]}`                 | 公開                                          |
 | GET /rooms/{id}/schedule        | `start,end` 最大 7 天 → `{items:[{id,starts_at,ends_at,status}]}`；無借用人／用途         | 公開                                          |
 | POST /reservations              | `{room_id,starts_at,ends_at,purpose,attendees,mode,request_id}` → 201 Reservation         | 已驗證 active 借用人                          |
-| GET /reservations               | `limit(1..100),offset,status?` → `{items,total}`；本人或管理員完整列表                    | 已登入                                        |
+| GET /reservations               | `limit(1..100),offset,status?,overdue?` → `{items,total}`；本人或管理員完整列表；`overdue=true` 只列已交付鑰匙且已過結束時間（逾時未還） | 已登入                                        |
 | PATCH /reservations/{id}/status | `{status,reason?}` → Reservation                                                          | 管理員；本人僅 cancelled                      |
-| GET /admin/users                | `limit,offset` → `{items,total}`                                                          | 管理員                                        |
+| GET /admin/users                | `limit,offset,q?,role?` → `{items,total}`；`q` 比對姓名、email、學號、系所（字面比對，≤80 字），`role` 為 borrower/admin | 管理員                                        |
 | PATCH /admin/users/{id}         | `{suspended:boolean}` → Profile                                                           | 管理員；即時生效，不接受 role                 |
-| POST /admin/violations          | `{user_id,reservation_id?,points,reason}` → Violation                                     | 管理員                                        |
+| POST /admin/violations          | `{user_id,reservation_id?,points,reason}` → Violation；對象須為借用人，否則 422           | 管理員                                        |
 | PATCH /admin/violations/{id}    | `{resolved:true}` → Violation                                                             | 管理員                                        |
 | GET /admin/violations           | `user_id?,limit=50,offset=0` → `{items,total}`；limit 1–100                               | 管理員；穩定排序，舊未結案紀錄可分頁讀取      |
 | GET /notifications              | `limit,offset` → `{items,total}`                                                          | 本人                                          |
