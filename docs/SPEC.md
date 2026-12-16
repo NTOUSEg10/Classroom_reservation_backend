@@ -95,7 +95,7 @@ AMR 只表示 OAuth 類型，沒有 provider 名稱，因此另外要求可信 a
 2. 每個保護 API 用 Supabase get-user 驗證 Bearer 並重新查 DB profile，權限不依賴前端或過期 role claim；Google session 刷新仍由 supabase-js 管理。
 3. 申請交易先 `SELECT profiles ... FOR UPDATE`（與停權更新共用鎖），確認 active/verified/違規，檢查本人同教室的有效申請沒有時間重疊，再插入 pending。寫 audit 和 notification 同一交易，任何一步失敗全部 rollback。
 4. 審核鎖定 reservation、借用人及 room，確認角色和合法狀態；核准更新由 GiST 排他約束再防守。鎖等待有 timeout，映射成 409/503 可重試，不能返回假成功。
-5. 通知 row 在同一交易持久化，Realtime 隨 WAL 發出。背景 worker 從 DB 領取未發送訊息，呼叫 Edge Function；失敗保留 attempts/error/next_attempt_at，指數退避且可在通知中心補讀。前端 2s 補讀與重新連線補讀防止漏事件；不暴露其他人的通知。
+5. 通知 row 在同一交易持久化，Realtime 隨 WAL 發出。背景 worker 從 DB 領取未發送訊息，呼叫 Edge Function；失敗保留 attempts/error/next_attempt_at，指數退避且可在通知中心補讀。前端補讀防止漏事件：Realtime 未連上或中斷時每 2s 補讀，連上（SUBSCRIBED）後降為每 30s，分頁在背景時暫停、回到前景與重新連線時立即補讀；不暴露其他人的通知。
 6. Storage 只存校方樓層圖；private bucket 與管理員上傳策略，公開顯示用有限時 signed URL；無校方圖時同源 SVG＋位置文字仍可使用。
 
 本機真實 PostgreSQL 驗證 SQL 與 HTTP API；Supabase Auth 及 Push 的測試使用 HTTP transport fixture，不在生產提供測試登入或信任任意 token。正式 Supabase 端到端驗收另外執行。
