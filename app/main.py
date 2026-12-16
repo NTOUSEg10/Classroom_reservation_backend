@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx
 from fastapi import (
+    BackgroundTasks,
     Depends,
     FastAPI,
     HTTPException,
@@ -52,6 +53,10 @@ from .models import (
     ViolationCreate,
     ViolationResolve,
 )
+from .notification_email import (
+    send_notification_email,
+    send_reservation_decision,
+)
 from .rules import (
     ensure_eligible,
     validate_booking,
@@ -73,6 +78,7 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings()
     clock = clock or (lambda: datetime.now(UTC))
+    notifications_url = settings.frontend_origin.rstrip("/") + "/notifications"
 
     @asynccontextmanager
     async def lifespan(app):
@@ -596,7 +602,10 @@ def create_app(
 
     @app.patch("/api/reservations/{reservation_id}/status")
     async def change_status(
-        reservation_id: UUID, data: StatusChange, user=Depends(current_user)
+        reservation_id: UUID,
+        data: StatusChange,
+        background_tasks: BackgroundTasks,
+        user=Depends(current_user),
     ):
         actor = user["profile"]
         if actor["role"] != "admin" and data.status != "cancelled":
@@ -680,7 +689,20 @@ def create_app(
                 now,
                 reservation_id,
             )
-            return await reservation_detail(conn, reservation_id)
+            detail = await reservation_detail(conn, reservation_id)
+        if data.status in {"approved", "rejected"}:
+            background_tasks.add_task(
+                send_reservation_decision,
+                app.state.http_client,
+                settings,
+                reservation_id=reservation_id,
+                recipient=profile["email"],
+                room_name=room["name"],
+                starts_at=row["starts_at"],
+                ends_at=row["ends_at"],
+                status=data.status,
+            )
+        return detail
 
     @app.get("/api/admin/users")
     async def admin_users(
@@ -699,7 +721,10 @@ def create_app(
 
     @app.patch("/api/admin/users/{user_id}")
     async def change_user(
-        user_id: UUID, data: UserChange, user=Depends(current_admin)
+        user_id: UUID,
+        data: UserChange,
+        background_tasks: BackgroundTasks,
+        user=Depends(current_admin),
     ):
         now = clock()
         async with transaction(app.state.pool) as conn:
@@ -733,11 +758,26 @@ def create_app(
                 else "帳號借用資格已恢復。",
                 now,
             )
+        if data.suspended and not profile["suspended"]:
+            background_tasks.add_task(
+                send_notification_email,
+                app.state.http_client,
+                settings,
+                recipient=profile["email"],
+                event_key=f"account-suspension/{user_id}/{uuid4()}",
+                subject="海大教室借用｜借用資格已停權",
+                message=(
+                    "管理員已暫停您的教室借用資格。如有疑問，請洽平台管理員。\n"
+                    f"查看通知中心：{notifications_url}"
+                ),
+            )
         return dict(result)
 
     @app.post("/api/admin/violations", status_code=201)
     async def create_violation(
-        data: ViolationCreate, user=Depends(current_admin)
+        data: ViolationCreate,
+        background_tasks: BackgroundTasks,
+        user=Depends(current_admin),
     ):
         now = clock()
         async with transaction(app.state.pool) as conn:
@@ -749,9 +789,11 @@ def create_app(
                 )
                 if not row or row["user_id"] != data.user_id:
                     raise HTTPException(422, "違規借用紀錄與借用人不符")
-            if not await conn.fetchrow(
-                "SELECT id FROM profiles WHERE id=$1 FOR UPDATE", data.user_id
-            ):
+            profile = await conn.fetchrow(
+                "SELECT email,suspended FROM profiles WHERE id=$1 FOR UPDATE",
+                data.user_id,
+            )
+            if not profile:
                 raise HTTPException(404, "找不到帳號")
             result = await conn.fetchrow(
                 """INSERT INTO violations(user_id,reservation_id,points,reason,created_by,created_at)
@@ -763,7 +805,8 @@ def create_app(
                 user["profile"]["id"],
                 now,
             )
-            if await points_for(conn, data.user_id) >= 3:
+            total_points = await points_for(conn, data.user_id)
+            if total_points >= 3:
                 await conn.execute(
                     "UPDATE profiles SET suspended=true WHERE id=$1",
                     data.user_id,
@@ -784,6 +827,18 @@ def create_app(
                 now,
                 data.reservation_id,
             )
+        message = f"管理員新增 {data.points} 點違規，目前累計 {total_points} 點。"
+        if total_points >= 3 and not profile["suspended"]:
+            message += "\n有效違規達 3 點，您的教室借用資格已暫停。"
+        background_tasks.add_task(
+            send_notification_email,
+            app.state.http_client,
+            settings,
+            recipient=profile["email"],
+            event_key=f"violation-created/{result['id']}",
+            subject="海大教室借用｜違規紀錄更新",
+            message=f"{message}\n查看通知中心及違規原因：{notifications_url}",
+        )
         return dict(result)
 
     @app.patch("/api/admin/violations/{violation_id}")
