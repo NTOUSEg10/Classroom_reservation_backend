@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from time import perf_counter
 from typing import Callable
 from uuid import UUID, uuid4
@@ -59,6 +59,7 @@ from .notification_email import (
     queue_reservation_decision,
 )
 from .rules import (
+    TAIPEI,
     ensure_eligible,
     urgent_cutoff,
     validate_booking,
@@ -82,7 +83,7 @@ async def attach_review_info(conn, items, cutoff):
         return
     rows = await conn.fetch(
         """SELECT r.id AS for_id,o.id,o.status,p.name AS user_name,
-             o.starts_at,o.ends_at,o.created_at
+             o.starts_at,o.ends_at,o.created_at,o.purpose,o.attendees
            FROM reservations r
            JOIN reservations o ON o.room_id=r.room_id AND o.id<>r.id
              AND o.status IN ('pending','approved','checked_out')
@@ -642,9 +643,17 @@ def create_app(
         offset: int = Query(0, ge=0),
         status: Status | None = None,
         overdue: bool = False,
+        keys: bool = False,
+        day: date | None = None,
         mine: bool = False,
         user=Depends(current_user),
     ):
+        """status: one status. overdue: key handed over and not back 30
+        minutes after the booking ended (逾時未還), the same check and grace
+        as the admins' reminder. keys: what the key desk handles, approved and
+        not yet ended or the key out, by start time; day (Taipei) keeps the
+        approved ones starting that day and every key still out. mine: only
+        the caller's own (我的借用), admins included."""
         # Borrowers only ever see their own bookings, whatever they ask for.
         # Admins see everyone's (借用管理) unless mine (我的借用).
         owner = (
@@ -652,42 +661,60 @@ def create_app(
             if user["profile"]["role"] == "admin" and not mine
             else user["profile"]["id"]
         )
-        # overdue: key handed over and not back 30 minutes after the booking
-        # ended (逾時未還): the same check and grace as the admins' reminder.
         now = clock()
-        overdue_at = now - RETURN_GRACE_PERIOD if overdue else None
-        # The review queue: urgent first (starts before the end of the next
-        # working day), then first come, first served. Other lists: newest.
         cutoff = urgent_cutoff(now)
-        order, extra = (
-            (" ORDER BY r.starts_at<$6 DESC,r.created_at,r.id", [cutoff])
-            if status == "pending"
-            else (" ORDER BY r.created_at DESC,r.id", [])
-        )
-        where = (
-            " WHERE ($1::uuid IS NULL OR r.user_id=$1) AND ($2::text IS NULL OR r.status=$2)"
-            " AND ($5::timestamptz IS NULL OR (r.status='checked_out'"
-            " AND r.key_returned_at IS NULL AND r.ends_at<=$5))"
-        )
+        args: list = []
+
+        def arg(value):
+            args.append(value)
+            return f"${len(args)}"
+
+        where = ["TRUE"]
+        if owner is not None:
+            where.append(f"r.user_id={arg(owner)}")
+        if status is not None:
+            where.append(f"r.status={arg(status)}")
+        if overdue:
+            where.append(
+                "r.status='checked_out' AND r.key_returned_at IS NULL"
+                f" AND r.ends_at<={arg(now - RETURN_GRACE_PERIOD)}"
+            )
+        if keys:
+            approved = f"r.status='approved' AND r.ends_at>{arg(now)}"
+            if day is not None:
+                start = datetime.combine(day, time(), TAIPEI)
+                approved += (
+                    f" AND r.starts_at>={arg(start)}"
+                    f" AND r.starts_at<{arg(start + timedelta(days=1))}"
+                )
+            where.append(f"(r.status='checked_out' OR ({approved}))")
+        condition = " WHERE " + " AND ".join(f"({part})" for part in where)
+        # The review queue: urgent first (starts before the end of the next
+        # working day), then first come, first served. The key desk: by start
+        # time. Other lists: newest first.
+        if status == "pending":
+            order = (
+                f" ORDER BY r.starts_at<{arg(cutoff)} DESC,r.created_at,r.id"
+            )
+        elif keys:
+            order = " ORDER BY r.starts_at,r.id"
+        else:
+            order = " ORDER BY r.created_at DESC,r.id"
         async with app.state.pool.acquire() as conn:
             async with conn.transaction(
                 isolation="repeatable_read", readonly=True
             ):
+                count_args = len(args) - (status == "pending")
                 total = await conn.fetchval(
-                    "SELECT count(*) FROM reservations r"
-                    + where.replace("$5", "$3"),
-                    owner,
-                    status,
-                    overdue_at,
+                    "SELECT count(*) FROM reservations r" + condition,
+                    *args[:count_args],
                 )
                 rows = await conn.fetch(
-                    RESERVATION_SELECT + where + order + " LIMIT $3 OFFSET $4",
-                    owner,
-                    status,
-                    limit,
-                    offset,
-                    overdue_at,
-                    *extra,
+                    RESERVATION_SELECT
+                    + condition
+                    + order
+                    + f" LIMIT {arg(limit)} OFFSET {arg(offset)}",
+                    *args,
                 )
                 items = [dict(r) for r in rows]
                 if owner is None:

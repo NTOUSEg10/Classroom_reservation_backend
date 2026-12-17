@@ -164,6 +164,8 @@ async def test_conflicts_cover_every_page_and_approved_bookings(
         "starts_at",
         "ends_at",
         "created_at",
+        "purpose",
+        "attendees",
     }
 
     # Borrowers never see others' bookings through this.
@@ -263,3 +265,77 @@ async def test_one_booking_reads_for_its_owner_and_admins(
 async def test_config_gives_the_return_grace(api):
     response = await api.get("/api/config")
     assert response.json()["return_grace_minutes"] == 30
+
+
+async def test_key_desk_lists_by_start_time_and_keeps_keys_out(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    third = await add_profile(db, auth, index=3)
+    fourth = await add_profile(db, auth, index=4)
+    headers = auth.headers(admin)
+
+    async def approve(reservation_id, *more):
+        for status in ("approved", *more):
+            response = await api.patch(
+                f"/api/reservations/{reservation_id}/status",
+                headers=headers,
+                json={"status": status},
+            )
+            assert response.status_code == 200, response.text
+
+    # Clock: Monday 2026-10-12 10:00 Taipei.
+    tomorrow = await book(api, auth, third, clock)
+    later_today = await book(
+        api,
+        auth,
+        other_borrower,
+        clock,
+        start="2026-10-12T14:00:00+08:00",
+        end="2026-10-12T16:00:00+08:00",
+    )
+    out = await book(
+        api,
+        auth,
+        borrower,
+        clock,
+        start="2026-10-12T10:00:00+08:00",
+        end="2026-10-12T11:00:00+08:00",
+    )
+    await book(  # still pending: not the key desk's
+        api,
+        auth,
+        fourth,
+        clock,
+        start="2026-10-12T16:00:00+08:00",
+        end="2026-10-12T17:00:00+08:00",
+    )
+    await approve(tomorrow)
+    await approve(later_today)
+    await approve(out, "checked_out")
+
+    async def desk(**params):
+        response = await api.get(
+            "/api/reservations",
+            headers=headers,
+            params={"keys": "true", **params},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        if "limit" not in params:
+            assert body["total"] == len(body["items"])
+        return [item["id"] for item in body["items"]]
+
+    assert await desk(day="2026-10-12") == [out, later_today]
+    assert await desk() == [out, later_today, tomorrow]
+    assert await desk(day="2026-10-12", limit=1, offset=1) == [later_today]
+    paged = await api.get(
+        "/api/reservations",
+        headers=headers,
+        params={"keys": "true", "day": "2026-10-12", "limit": 1},
+    )
+    assert paged.json()["total"] == 2
+
+    # Next morning: yesterday's key is still out; the ended booking is gone.
+    clock.now = taipei("2026-10-13T09:00")
+    assert await desk(day="2026-10-13") == [out, tomorrow]
+    assert await desk() == [out, tomorrow]
