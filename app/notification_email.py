@@ -1,19 +1,17 @@
-import logging
+import json
 from datetime import datetime
 from uuid import UUID
 
-import httpx
+import asyncpg
 
 from .config import Settings
 from .rules import TAIPEI
 
 
-logger = logging.getLogger(__name__)
-
-
-async def send_reservation_decision(
-    client: httpx.AsyncClient,
+async def queue_reservation_decision(
+    conn: asyncpg.Connection,
     settings: Settings,
+    now: datetime,
     *,
     reservation_id: UUID,
     recipient: str,
@@ -26,9 +24,10 @@ async def send_reservation_decision(
     start = starts_at.astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
     end = ends_at.astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
     details_url = settings.frontend_origin.rstrip("/") + "/reservations"
-    await send_notification_email(
-        client,
+    await queue_notification_email(
+        conn,
         settings,
+        now,
         recipient=recipient,
         event_key=f"reservation-decision/{reservation_id}/{status}",
         subject=f"海大教室借用｜申請{decision}",
@@ -41,9 +40,10 @@ async def send_reservation_decision(
     )
 
 
-async def send_notification_email(
-    client: httpx.AsyncClient,
+async def queue_notification_email(
+    conn: asyncpg.Connection,
     settings: Settings,
+    now: datetime,
     *,
     recipient: str,
     event_key: str,
@@ -52,26 +52,16 @@ async def send_notification_email(
 ) -> None:
     if not (settings.resend_api_key and settings.resend_from_email):
         return
-    try:
-        response = await client.post(
-            "https://api.resend.com/emails",
-            headers={
-                "Authorization": f"Bearer {settings.resend_api_key}",
-                "Idempotency-Key": event_key,
-            },
-            json={
-                "from": settings.resend_from_email,
-                "to": [recipient],
-                "subject": subject,
-                "text": message + "\n\n此信由系統自動寄出，請勿直接回覆。",
-            },
-            timeout=5.0,
-        )
-        response.raise_for_status()
-    except httpx.HTTPStatusError as error:
-        logger.warning(
-            "notification_email_rejected status=%s",
-            error.response.status_code,
-        )
-    except httpx.RequestError:
-        logger.warning("notification_email_request_failed")
+    payload = {
+        "from": settings.resend_from_email,
+        "to": [recipient],
+        "subject": subject,
+        "text": message + "\n\n此信由系統自動寄出，請勿直接回覆。",
+    }
+    await conn.execute(
+        """INSERT INTO email_outbox(event_key,payload,created_at,next_attempt_at)
+           VALUES ($1,$2::jsonb,$3,$3) ON CONFLICT (event_key) DO NOTHING""",
+        event_key,
+        json.dumps(payload),
+        now,
+    )

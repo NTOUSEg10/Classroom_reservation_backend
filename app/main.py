@@ -8,7 +8,6 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx
 from fastapi import (
-    BackgroundTasks,
     Depends,
     FastAPI,
     HTTPException,
@@ -54,8 +53,8 @@ from .models import (
     ViolationResolve,
 )
 from .notification_email import (
-    send_notification_email,
-    send_reservation_decision,
+    queue_notification_email,
+    queue_reservation_decision,
 )
 from .rules import (
     ensure_eligible,
@@ -116,7 +115,7 @@ def create_app(
                 max_connections=100, max_keepalive_connections=20
             ),
         )
-        task = None
+        tasks = []
         if (
             settings.push_dispatch_enabled
             and settings.enable_notification_worker
@@ -124,21 +123,39 @@ def create_app(
         ):
             from notification_worker.worker import run_worker
 
-            task = asyncio.create_task(
-                run_worker(
-                    app.state.pool,
-                    settings.supabase_url.rstrip("/")
-                    + "/functions/v1/dispatch-push",
-                    settings.dispatch_secret,
-                    settings.supabase_service_key,
-                    clock=clock,
+            tasks.append(
+                asyncio.create_task(
+                    run_worker(
+                        app.state.pool,
+                        settings.supabase_url.rstrip("/")
+                        + "/functions/v1/dispatch-push",
+                        settings.dispatch_secret,
+                        settings.supabase_service_key,
+                        clock=clock,
+                    )
+                )
+            )
+        if (
+            settings.enable_notification_worker
+            and settings.resend_api_key
+            and settings.resend_from_email
+            and app.state.pool
+        ):
+            from notification_worker.email import run_email_worker
+
+            tasks.append(
+                asyncio.create_task(
+                    run_email_worker(
+                        app.state.pool, settings.resend_api_key, clock=clock
+                    )
                 )
             )
         try:
             yield
         finally:
-            if task:
+            for task in tasks:
                 task.cancel()
+            for task in tasks:
                 with suppress(asyncio.CancelledError):
                     await task
             await app.state.http_client.aclose()
@@ -604,7 +621,6 @@ def create_app(
     async def change_status(
         reservation_id: UUID,
         data: StatusChange,
-        background_tasks: BackgroundTasks,
         user=Depends(current_user),
     ):
         actor = user["profile"]
@@ -689,20 +705,19 @@ def create_app(
                 now,
                 reservation_id,
             )
-            detail = await reservation_detail(conn, reservation_id)
-        if data.status in {"approved", "rejected"}:
-            background_tasks.add_task(
-                send_reservation_decision,
-                app.state.http_client,
-                settings,
-                reservation_id=reservation_id,
-                recipient=profile["email"],
-                room_name=room["name"],
-                starts_at=row["starts_at"],
-                ends_at=row["ends_at"],
-                status=data.status,
-            )
-        return detail
+            if data.status in {"approved", "rejected"}:
+                await queue_reservation_decision(
+                    conn,
+                    settings,
+                    now,
+                    reservation_id=reservation_id,
+                    recipient=profile["email"],
+                    room_name=room["name"],
+                    starts_at=row["starts_at"],
+                    ends_at=row["ends_at"],
+                    status=data.status,
+                )
+            return await reservation_detail(conn, reservation_id)
 
     @app.get("/api/admin/users")
     async def admin_users(
@@ -723,7 +738,6 @@ def create_app(
     async def change_user(
         user_id: UUID,
         data: UserChange,
-        background_tasks: BackgroundTasks,
         user=Depends(current_admin),
     ):
         now = clock()
@@ -758,25 +772,24 @@ def create_app(
                 else "帳號借用資格已恢復。",
                 now,
             )
-        if data.suspended and not profile["suspended"]:
-            background_tasks.add_task(
-                send_notification_email,
-                app.state.http_client,
-                settings,
-                recipient=profile["email"],
-                event_key=f"account-suspension/{user_id}/{uuid4()}",
-                subject="海大教室借用｜借用資格已停權",
-                message=(
-                    "管理員已暫停您的教室借用資格。如有疑問，請洽平台管理員。\n"
-                    f"查看通知中心：{notifications_url}"
-                ),
-            )
+            if data.suspended and not profile["suspended"]:
+                await queue_notification_email(
+                    conn,
+                    settings,
+                    now,
+                    recipient=profile["email"],
+                    event_key=f"account-suspension/{user_id}/{uuid4()}",
+                    subject="海大教室借用｜借用資格已停權",
+                    message=(
+                        "管理員已暫停您的教室借用資格。如有疑問，請洽平台管理員。\n"
+                        f"查看通知中心：{notifications_url}"
+                    ),
+                )
         return dict(result)
 
     @app.post("/api/admin/violations", status_code=201)
     async def create_violation(
         data: ViolationCreate,
-        background_tasks: BackgroundTasks,
         user=Depends(current_admin),
     ):
         now = clock()
@@ -827,18 +840,20 @@ def create_app(
                 now,
                 data.reservation_id,
             )
-        message = f"管理員新增 {data.points} 點違規，目前累計 {total_points} 點。"
-        if total_points >= 3 and not profile["suspended"]:
-            message += "\n有效違規達 3 點，您的教室借用資格已暫停。"
-        background_tasks.add_task(
-            send_notification_email,
-            app.state.http_client,
-            settings,
-            recipient=profile["email"],
-            event_key=f"violation-created/{result['id']}",
-            subject="海大教室借用｜違規紀錄更新",
-            message=f"{message}\n查看通知中心及違規原因：{notifications_url}",
-        )
+            message = (
+                f"管理員新增 {data.points} 點違規，目前累計 {total_points} 點。"
+            )
+            if total_points >= 3 and not profile["suspended"]:
+                message += "\n有效違規達 3 點，您的教室借用資格已暫停。"
+            await queue_notification_email(
+                conn,
+                settings,
+                now,
+                recipient=profile["email"],
+                event_key=f"violation-created/{result['id']}",
+                subject="海大教室借用｜違規紀錄更新",
+                message=f"{message}\n查看通知中心及違規原因：{notifications_url}",
+            )
         return dict(result)
 
     @app.patch("/api/admin/violations/{violation_id}")
