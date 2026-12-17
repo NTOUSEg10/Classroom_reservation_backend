@@ -116,6 +116,14 @@ def create_app(
             ),
         )
         tasks = []
+        if settings.enable_notification_worker and app.state.pool:
+            from notification_worker.overdue import run_overdue_reminders
+
+            tasks.append(
+                asyncio.create_task(
+                    run_overdue_reminders(app.state.pool, clock=clock)
+                )
+            )
         if (
             settings.push_dispatch_enabled
             and settings.enable_notification_worker

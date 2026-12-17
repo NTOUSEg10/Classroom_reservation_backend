@@ -91,6 +91,7 @@ async def test_application_pool_receives_verified_tls_even_during_development(
     monkeypatch.setattr("app.main.asyncpg.create_pool", create_pool)
     settings = Settings(
         environment="development",
+        enable_notification_worker=False,
         database_url="postgresql://test:fixture@pooler.example.test:5432/ntou?sslmode=disable",
         _env_file=None,
     )

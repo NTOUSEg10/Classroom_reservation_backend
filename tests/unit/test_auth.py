@@ -79,6 +79,7 @@ async def identity_response(
 
     settings = Settings(
         environment="test",
+        enable_notification_worker=False,
         supabase_url="https://fixture.supabase.co",
         supabase_publishable_key="test-public",
         _env_file=None,
@@ -117,6 +118,7 @@ async def test_bearer_validation_maps_upstream_failures_without_profile_data(
 
     settings = Settings(
         environment="test",
+        enable_notification_worker=False,
         supabase_url="https://fixture.supabase.co",
         supabase_publishable_key="test-public",
         _env_file=None,
@@ -143,6 +145,7 @@ async def test_bearer_validation_maps_upstream_failures_without_profile_data(
 async def test_invalid_auth_user_payload_cannot_become_an_identity(identifier):
     settings = Settings(
         environment="test",
+        enable_notification_worker=False,
         supabase_url="https://fixture.supabase.co",
         supabase_publishable_key="test-public",
         _env_file=None,
@@ -173,6 +176,7 @@ async def test_upstream_network_failure_returns_retryable_503():
 
     settings = Settings(
         environment="test",
+        enable_notification_worker=False,
         supabase_url="https://fixture.supabase.co",
         supabase_publishable_key="test-public",
         _env_file=None,
@@ -502,6 +506,7 @@ async def test_eligibility_uses_one_profile_snapshot_and_revalidates_each_reques
     app = create_app(
         Settings(
             environment="test",
+            enable_notification_worker=False,
             supabase_url="https://fixture.supabase.co",
             supabase_publishable_key="test-public",
             _env_file=None,
@@ -536,6 +541,7 @@ async def test_eligibility_does_not_query_database_when_live_auth_is_revoked():
     app = create_app(
         Settings(
             environment="test",
+            enable_notification_worker=False,
             supabase_url="https://fixture.supabase.co",
             supabase_publishable_key="test-public",
             _env_file=None,

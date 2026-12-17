@@ -89,6 +89,8 @@ SQL 排他約束、row locks、RLS／grants 與 API 用真實 PostgreSQL 驗證�
 
 ## 推播與圖資
 
+借用結束滿 30 分鐘且鑰匙仍未歸還時，通知 worker 會在下一次檢查時向管理員的通知中心各新增一則提醒。已訂閱裝置推播的管理員也可收到推播。每筆借用只提醒一次，是否記點由管理員決定。啟用 `ENABLE_NOTIFICATION_WORKER` 即會檢查逾期，站內提醒可在關閉背景推播時使用。
+
 ```powershell
 deno run --allow-write scripts/generate-vapid.ts .local/vapid-private.json
 ```
