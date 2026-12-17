@@ -460,7 +460,12 @@ def create_app(
         }
 
     @app.get("/api/rooms/{room_id}/schedule")
-    async def schedule(room_id: UUID, start: datetime, end: datetime):
+    async def schedule(
+        room_id: UUID, start: datetime, end: datetime, pending: bool = False
+    ):
+        # pending=true adds requests still under review (時段＋狀態 only), so
+        # a borrower sees a likely clash before applying; the default stays
+        # what holds the room (approved, checked_out).
         validate_interval(start, end)
         async with app.state.pool.acquire() as conn:
             if not await conn.fetchval(
@@ -470,10 +475,13 @@ def create_app(
                 raise HTTPException(404, "找不到教室")
             rows = await conn.fetch(
                 """SELECT id,starts_at,ends_at,status FROM reservations
-              WHERE room_id=$1 AND starts_at<$3 AND ends_at>$2 AND status IN ('approved','checked_out') ORDER BY starts_at""",
+              WHERE room_id=$1 AND starts_at<$3 AND ends_at>$2
+              AND (status IN ('approved','checked_out') OR ($4 AND status='pending'))
+              ORDER BY starts_at""",
                 room_id,
                 start,
                 end,
+                pending,
             )
         return {"items": [dict(r) for r in rows]}
 
@@ -723,8 +731,12 @@ def create_app(
                 role,
                 pattern,
             )
+            # Open violations only, the same sum eligibility checks.
             rows = await conn.fetch(
-                "SELECT * FROM profiles"
+                """SELECT p.*,
+                  (SELECT COALESCE(sum(v.points),0)::int FROM violations v
+                    WHERE v.user_id=p.id AND NOT v.resolved) AS violation_points
+                  FROM profiles p"""
                 + where
                 + " ORDER BY created_at DESC,id LIMIT $1 OFFSET $2",
                 limit,

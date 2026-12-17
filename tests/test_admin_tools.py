@@ -112,3 +112,37 @@ async def test_overdue_lists_keys_not_back_after_the_booking(
         "/api/reservations", headers=headers, params={"overdue": "true"}
     )
     assert cleared.json()["total"] == 0
+
+
+async def test_user_list_shows_unresolved_violation_points(
+    api, auth, borrower, other_borrower, admin
+):
+    headers = auth.headers(admin)
+    first = await api.post(
+        "/api/admin/violations",
+        headers=headers,
+        json={"user_id": borrower["id"], "points": 2, "reason": "逾時歸還"},
+    )
+    assert first.status_code == 201, first.text
+    resolved = await api.post(
+        "/api/admin/violations",
+        headers=headers,
+        json={"user_id": borrower["id"], "points": 1, "reason": "未鎖門"},
+    )
+    assert resolved.status_code == 201, resolved.text
+    closed = await api.patch(
+        f"/api/admin/violations/{resolved.json()['id']}",
+        headers=headers,
+        json={"resolved": True},
+    )
+    assert closed.status_code == 200, closed.text
+
+    listed = await api.get(
+        "/api/admin/users", headers=headers, params={"role": "borrower"}
+    )
+    assert listed.status_code == 200, listed.text
+    points = {
+        item["id"]: item["violation_points"] for item in listed.json()["items"]
+    }
+    # Only open violations count, as for eligibility.
+    assert points == {borrower["id"]: 2, other_borrower["id"]: 0}
