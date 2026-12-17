@@ -1,7 +1,7 @@
 """Admin helpers for recording violations: user search, borrower-only
 violations and the overdue-key filter."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -95,7 +95,16 @@ async def test_overdue_lists_keys_not_back_after_the_booking(
     )
     assert during.json() == {"items": [], "total": 0}
 
-    clock.now = datetime.fromisoformat(booking["ends_at"])
+    # Overdue only 30 minutes after the end, as the admins' reminder.
+    ended = datetime.fromisoformat(booking["ends_at"])
+    for wait in (timedelta(0), timedelta(minutes=29)):
+        clock.now = ended + wait
+        grace = await api.get(
+            "/api/reservations", headers=headers, params={"overdue": "true"}
+        )
+        assert grace.json() == {"items": [], "total": 0}
+
+    clock.now = ended + timedelta(minutes=30)
     after = await api.get(
         "/api/reservations", headers=headers, params={"overdue": "true"}
     )

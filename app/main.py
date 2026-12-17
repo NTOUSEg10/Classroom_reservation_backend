@@ -53,6 +53,7 @@ from .models import (
     ViolationCreate,
     ViolationResolve,
 )
+from notification_worker.overdue import RETURN_GRACE_PERIOD
 from .notification_email import (
     queue_notification_email,
     queue_reservation_decision,
@@ -616,8 +617,9 @@ def create_app(
             if user["profile"]["role"] == "admin"
             else user["profile"]["id"]
         )
-        # overdue: key handed over and the booking already ended (逾時未還).
-        overdue_at = clock() if overdue else None
+        # overdue: key handed over and not back 30 minutes after the booking
+        # ended (逾時未還), the same grace the admins' reminder waits.
+        overdue_at = clock() - RETURN_GRACE_PERIOD if overdue else None
         where = (
             " WHERE ($1::uuid IS NULL OR r.user_id=$1) AND ($2::text IS NULL OR r.status=$2)"
             " AND ($5::timestamptz IS NULL OR (r.status='checked_out' AND r.ends_at<=$5))"
