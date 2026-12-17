@@ -769,6 +769,8 @@ def create_app(
             if actor["role"] != "admin" and row["user_id"] != actor["id"]:
                 raise HTTPException(403, "只能取消自己的申請")
             validate_transition(row["status"], data.status, data.reason)
+            if actor["role"] != "admin" and row["starts_at"] <= clock():
+                raise HTTPException(409, "借用已開始，無法自行取消")
             if data.reject_ids:
                 if data.status != "approved":
                     raise HTTPException(422, "只有核准時可一併拒絕其他申請")

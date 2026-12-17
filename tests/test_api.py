@@ -3,7 +3,7 @@
 import asyncio
 import base64
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -918,6 +918,40 @@ async def test_owner_history_cancel_and_notifications_do_not_leak(
     ).status_code == 200
 
 
+@pytest.mark.parametrize("initial_status", ["pending", "approved"])
+@pytest.mark.parametrize("seconds_from_start", [-1, 0, 1])
+async def test_borrower_can_only_cancel_before_start(
+    api, auth, clock, borrower, admin, initial_status, seconds_from_start
+):
+    booking = await submit(api, auth, borrower)
+    path = f"/api/reservations/{booking['id']}/status"
+    if initial_status == "approved":
+        approved = await api.patch(
+            path, headers=auth.headers(admin), json={"status": "approved"}
+        )
+        assert approved.status_code == 200
+
+    clock.now = datetime.fromisoformat(booking["starts_at"]) + timedelta(
+        seconds=seconds_from_start
+    )
+    headers = auth.headers(borrower)
+    action = {"status": "cancelled"}
+    cancelled = await api.patch(path, headers=headers, json=action)
+    if seconds_from_start < 0:
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == "cancelled"
+    else:
+        assert cancelled.status_code == 409
+        assert cancelled.json()["detail"] == "借用已開始，無法自行取消"
+        current = await api.get(
+            f"/api/reservations/{booking['id']}", headers=headers
+        )
+        assert current.json()["status"] == initial_status
+        assert (
+            await api.patch(path, headers=auth.headers(admin), json=action)
+        ).status_code == 200
+
+
 async def test_partial_overlap_blocked_adjacent_available_and_public_schedule_redacted(
     api, auth, borrower, other_borrower, admin
 ):
@@ -936,13 +970,14 @@ async def test_partial_overlap_blocked_adjacent_available_and_public_schedule_re
         start="2026-10-13T11:00:00+08:00",
         end="2026-10-13T13:00:00+08:00",
     )
-    assert (
-        await api.patch(
-            f"/api/reservations/{partial['id']}/status",
-            headers=auth.headers(admin),
-            json={"status": "approved"},
-        )
-    ).status_code == 409
+    assert partial["status"] == "pending"
+    collision = await api.patch(
+        f"/api/reservations/{partial['id']}/status",
+        headers=auth.headers(admin),
+        json={"status": "approved"},
+    )
+    assert collision.status_code == 409
+    assert collision.json()["detail"] == "此教室時段已被核准借用"
     adjacent = await submit(
         api,
         auth,
