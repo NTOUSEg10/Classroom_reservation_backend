@@ -40,7 +40,7 @@ class ReservationCreate(Input):
     room_id: UUID
     starts_at: datetime
     ends_at: datetime
-    purpose: str = Field(min_length=2, max_length=500)
+    purpose: str = Field(min_length=1, max_length=500)
     attendees: int = Field(ge=1, le=1000)
     mode: Literal["immediate", "scheduled"]
     request_id: UUID

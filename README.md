@@ -77,6 +77,16 @@ deno test supabase/functions/dispatch-push/security_test.ts
 
 SQL 排他約束、row locks、RLS／grants 與 API 用真實 PostgreSQL 驗證。Supabase 上游 Google Auth／Storage／push mock 不能作為正式 SLA，新報告明示各自範圍。
 
+## 借用及帳號通知 Email
+
+在既有資料庫啟用新版寄信功能前，請先套用 [Email 寄信佇列遷移](supabase/migrations/20261217000000_email_outbox.sql)。新建資料庫的 `schema.sql` 已包含這張表。
+
+後端設定 `RESEND_API_KEY` 與 `RESEND_FROM_EMAIL` 後，核准、拒絕、記點與手動停權會將郵件和業務資料存入同一筆交易。啟用 `ENABLE_NOTIFICATION_WORKER=true` 會在背景寄送，即使關閉裝置推播也可寄信。寄件工作會保留在資料庫，服務重新啟動後可繼續處理。
+
+連線中斷、服務暫時失敗或限流時，寄信間隔從 30 秒起逐次加倍至一小時，並遵守較長的 `Retry-After` 秒數。補寄會沿用相同內容與事件識別碼。Resend 接受後即停止。永久錯誤或自首次嘗試起已滿 23 小時 59 分鐘的事件會停止自動寄送，避免在 [Resend 的 24 小時去重期限](https://resend.com/docs/dashboard/emails/idempotency-keys)外重複寄信。維運者可查詢 `email_outbox` 裡 `next_attempt_at IS NULL AND accepted_at IS NULL` 的紀錄與 `last_error`。先前版本漏寄的信不會回填。
+
+隔離環境可執行 `python -m pytest tests/test_notification_email.py -q`。測試使用本機測試 PostgreSQL 和模擬 Resend。
+
 ## 推播與圖資
 
 借用結束滿 30 分鐘且鑰匙仍未歸還時，通知 worker 會在下一次檢查時向管理員的通知中心各新增一則提醒。已訂閱裝置推播的管理員也可收到推播。每筆借用只提醒一次，是否記點由管理員決定。啟用 `ENABLE_NOTIFICATION_WORKER` 即會檢查逾期，站內提醒可在關閉背景推播時使用。

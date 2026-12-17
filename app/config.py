@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     auth_rate_window: int = Field(default=60, ge=1)
     enable_notification_worker: bool = True
     push_dispatch_enabled: bool = False
+    resend_api_key: str = Field(default="", repr=False)
+    resend_from_email: str = ""
 
     @model_validator(mode="after")
     def secure_production(self):
