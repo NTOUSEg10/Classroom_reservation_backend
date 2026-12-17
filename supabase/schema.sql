@@ -56,7 +56,7 @@ CREATE TABLE public.reservations (
   room_id uuid NOT NULL REFERENCES public.rooms(id),
   starts_at timestamptz NOT NULL,
   ends_at timestamptz NOT NULL,
-  purpose text NOT NULL CHECK (length(purpose) BETWEEN 2 AND 500),
+  purpose text NOT NULL CHECK (length(purpose) BETWEEN 1 AND 500),
   attendees integer NOT NULL CHECK (attendees > 0),
   mode text NOT NULL CHECK (mode IN ('immediate','scheduled')),
   status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','cancelled','checked_out','completed')),
@@ -108,6 +108,32 @@ CREATE TABLE public.notifications (
 );
 CREATE INDEX notifications_owner_history ON public.notifications(user_id,created_at DESC);
 CREATE INDEX notifications_outbox ON public.notifications(next_attempt_at,created_at) WHERE delivered_at IS NULL;
+CREATE TABLE IF NOT EXISTS public.email_outbox (
+  event_key text PRIMARY KEY,
+  payload jsonb NOT NULL,
+  created_at timestamptz NOT NULL,
+  next_attempt_at timestamptz,
+  first_attempt_at timestamptz,
+  attempts integer NOT NULL DEFAULT 0,
+  accepted_at timestamptz,
+  last_error text
+);
+CREATE INDEX IF NOT EXISTS email_outbox_ready ON public.email_outbox(next_attempt_at)
+  WHERE next_attempt_at IS NOT NULL;
+ALTER TABLE public.email_outbox ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.email_outbox FROM PUBLIC;
+DO $$ DECLARE client_role text; BEGIN
+  FOREACH client_role IN ARRAY ARRAY['anon','authenticated','service_role'] LOOP
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname=client_role) THEN
+      EXECUTE format('REVOKE ALL ON public.email_outbox FROM %I',client_role);
+    END IF;
+  END LOOP;
+END $$;
+DROP POLICY IF EXISTS email_worker_access ON public.email_outbox;
+CREATE POLICY email_worker_access ON public.email_outbox TO ntou_backend
+  USING (true) WITH CHECK (true);
+GRANT SELECT, INSERT, UPDATE(next_attempt_at,first_attempt_at,attempts,accepted_at,last_error)
+  ON public.email_outbox TO ntou_backend;
 CREATE TABLE public.push_subscriptions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES public.profiles(id),
