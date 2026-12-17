@@ -100,6 +100,15 @@ async def attach_review_info(conn, items, cutoff):
 
 
 NOTIFICATION_COLUMNS = "id,user_id,reservation_id,title,body,read_at,created_at"
+# A notice as the reader gets it. own_reservation: its booking is the
+# reader's own (null without one); admins also get notices about others'
+# bookings (the overdue-key reminder), which the app opens in 借用管理.
+NOTIFICATION_VIEW = (
+    "SELECT n.id,n.user_id,n.reservation_id,n.title,n.body,n.read_at,"
+    "n.created_at,CASE WHEN n.reservation_id IS NULL THEN NULL"
+    " ELSE r.user_id IS NOT DISTINCT FROM n.user_id END AS own_reservation"
+    " FROM {source} n LEFT JOIN reservations r ON r.id=n.reservation_id"
+)
 
 
 def create_app(
@@ -1144,7 +1153,9 @@ def create_app(
                 user["profile"]["id"],
             )
             rows = await conn.fetch(
-                f"SELECT {NOTIFICATION_COLUMNS} FROM notifications WHERE user_id=$1 ORDER BY created_at DESC,id LIMIT $2 OFFSET $3",
+                NOTIFICATION_VIEW.format(source="notifications")
+                + " WHERE n.user_id=$1 ORDER BY n.created_at DESC,n.id"
+                " LIMIT $2 OFFSET $3",
                 user["profile"]["id"],
                 limit,
                 offset,
@@ -1157,7 +1168,10 @@ def create_app(
     ):
         async with app.state.pool.acquire() as conn:
             row = await conn.fetchrow(
-                f"UPDATE notifications SET read_at=COALESCE(read_at,$3) WHERE id=$1 AND user_id=$2 RETURNING {NOTIFICATION_COLUMNS}",
+                "WITH updated AS (UPDATE notifications"
+                " SET read_at=COALESCE(read_at,$3) WHERE id=$1 AND user_id=$2"
+                f" RETURNING {NOTIFICATION_COLUMNS}) "
+                + NOTIFICATION_VIEW.format(source="updated"),
                 notification_id,
                 user["profile"]["id"],
                 clock(),
