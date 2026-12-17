@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 from fastapi import HTTPException
 
@@ -48,6 +48,15 @@ def validate_transition(current: str, target: str, reason: str | None):
         raise HTTPException(409, "不允許此借用狀態變更")
     if target == "rejected" and (not reason or len(reason.strip()) < 2):
         raise HTTPException(422, "拒絕申請須填寫理由")
+
+
+def urgent_cutoff(now: datetime) -> datetime:
+    """End of the next working day (Mon–Fri, Taipei): pending requests that
+    start before it are urgent. Public holidays are not counted."""
+    day = now.astimezone(TAIPEI).date() + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return datetime.combine(day + timedelta(days=1), time(), TAIPEI)
 
 
 def ensure_eligible(profile, points: int):

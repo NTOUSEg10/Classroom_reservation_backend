@@ -1,0 +1,265 @@
+"""The admins' review queue: urgent requests first, then first come, first
+served; every pending request lists the bookings it overlaps; approving can
+reject those in the same step. Also reading one booking and the grace time."""
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.rules import TAIPEI, urgent_cutoff
+from tests.harness import ROOM_ID, add_profile, booking_payload
+
+pytestmark = pytest.mark.asyncio
+
+
+def taipei(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=TAIPEI)
+
+
+@pytest.mark.parametrize(
+    ("now", "cutoff"),
+    [
+        # Monday: urgent until Tuesday ends.
+        ("2026-10-12T10:00", "2026-10-14T00:00"),
+        ("2026-10-12T23:59", "2026-10-14T00:00"),
+        # Friday and the weekend: urgent until Monday ends.
+        ("2026-10-16T09:00", "2026-10-20T00:00"),
+        ("2026-10-17T12:00", "2026-10-20T00:00"),
+        ("2026-10-18T12:00", "2026-10-20T00:00"),
+    ],
+)
+async def test_urgent_until_the_next_working_day_ends(now, cutoff):
+    assert urgent_cutoff(taipei(now)) == taipei(cutoff)
+    # The same instant given in UTC lands on the same Taipei day.
+    assert urgent_cutoff(taipei(now).astimezone(timezone.utc)) == taipei(cutoff)
+
+
+async def book(api, auth, user, clock, **changes):
+    clock.now += timedelta(minutes=1)  # distinct request times
+    response = await api.post(
+        "/api/reservations",
+        headers=auth.headers(user),
+        json=booking_payload(**changes),
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def pending_list(api, auth, admin, **params):
+    response = await api.get(
+        "/api/reservations",
+        headers=auth.headers(admin),
+        params={"status": "pending", **params},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def test_urgent_first_then_first_come_first_served(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    third = await add_profile(db, auth, index=3)
+    # Clock: Monday 10:00 Taipei, so urgent means starting before Wednesday.
+    later = await book(
+        api,
+        auth,
+        borrower,
+        clock,
+        start="2026-10-15T10:00:00+08:00",
+        end="2026-10-15T12:00:00+08:00",
+    )
+    urgent_late = await book(api, auth, other_borrower, clock)
+    urgent_early_request = await book(
+        api,
+        auth,
+        third,
+        clock,
+        start="2026-10-13T14:00:00+08:00",
+        end="2026-10-13T16:00:00+08:00",
+    )
+    # urgent_late was asked before urgent_early_request: it comes first.
+    items = (await pending_list(api, auth, admin))["items"]
+    assert [item["id"] for item in items] == [
+        urgent_late,
+        urgent_early_request,
+        later,
+    ]
+    assert [item["urgent"] for item in items] == [True, True, False]
+
+    # Other lists keep newest first.
+    everything = await api.get("/api/reservations", headers=auth.headers(admin))
+    assert [item["id"] for item in everything.json()["items"]] == [
+        urgent_early_request,
+        urgent_late,
+        later,
+    ]
+
+
+async def test_conflicts_cover_every_page_and_approved_bookings(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    third = await add_profile(db, auth, index=3)
+    fourth = await add_profile(db, auth, index=4)
+    other_room = await db.fetchval(
+        "SELECT id FROM rooms WHERE id<>$1 AND active LIMIT 1", ROOM_ID
+    )
+    approved = await book(api, auth, borrower, clock)
+    response = await api.patch(
+        f"/api/reservations/{approved}/status",
+        headers=auth.headers(admin),
+        json={"status": "approved"},
+    )
+    assert response.status_code == 200, response.text
+
+    # 10:00–12:00 is approved. Overlapping: 11:00–13:00 and 11:30–12:30.
+    first = await book(
+        api,
+        auth,
+        other_borrower,
+        clock,
+        start="2026-10-13T11:00:00+08:00",
+        end="2026-10-13T13:00:00+08:00",
+    )
+    second = await book(
+        api,
+        auth,
+        third,
+        clock,
+        start="2026-10-13T11:30:00+08:00",
+        end="2026-10-13T12:30:00+08:00",
+    )
+    # Not overlapping: right after the 11:00–13:00 one (an edge only)...
+    after = await book(
+        api,
+        auth,
+        fourth,
+        clock,
+        start="2026-10-13T13:00:00+08:00",
+        end="2026-10-13T14:00:00+08:00",
+    )
+    # ...and the same time in another room.
+    elsewhere = await book(api, auth, borrower, clock, room_id=other_room)
+
+    # One per page: the overlaps are still found.
+    pages = [
+        (await pending_list(api, auth, admin, limit=1, offset=offset))["items"][
+            0
+        ]
+        for offset in range(4)
+    ]
+    conflicts = {
+        item["id"]: [(c["id"], c["status"]) for c in item["conflicts"]]
+        for item in pages
+    }
+    assert conflicts == {
+        first: [(approved, "approved"), (second, "pending")],
+        second: [(approved, "approved"), (first, "pending")],
+        after: [],
+        elsewhere: [],
+    }
+    assert set(pages[0]["conflicts"][0]) == {
+        "id",
+        "status",
+        "user_name",
+        "starts_at",
+        "ends_at",
+        "created_at",
+    }
+
+    # Borrowers never see others' bookings through this.
+    own = await api.get(
+        "/api/reservations", headers=auth.headers(other_borrower)
+    )
+    assert [item["id"] for item in own.json()["items"]] == [first]
+    assert "conflicts" not in own.json()["items"][0]
+
+
+async def test_approving_can_reject_the_overlapping_requests(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    third = await add_profile(db, auth, index=3)
+    chosen = await book(api, auth, borrower, clock)
+    loser = await book(api, auth, other_borrower, clock)
+    not_overlapping = await book(
+        api,
+        auth,
+        third,
+        clock,
+        start="2026-10-13T14:00:00+08:00",
+        end="2026-10-13T16:00:00+08:00",
+    )
+    headers = auth.headers(admin)
+
+    # A reason is needed, and only approving may reject others.
+    no_reason = await api.patch(
+        f"/api/reservations/{chosen}/status",
+        headers=headers,
+        json={"status": "approved", "reject_ids": [loser]},
+    )
+    assert no_reason.status_code == 422, no_reason.text
+    not_approving = await api.patch(
+        f"/api/reservations/{chosen}/status",
+        headers=headers,
+        json={
+            "status": "rejected",
+            "reason": "不符規定",
+            "reject_ids": [loser],
+            "reject_reason": "該時段已核准其他借用",
+        },
+    )
+    assert not_approving.status_code == 422, not_approving.text
+
+    before = await db.fetchval("SELECT count(*) FROM notifications")
+    response = await api.patch(
+        f"/api/reservations/{chosen}/status",
+        headers=headers,
+        json={
+            "status": "approved",
+            "reject_ids": [loser, not_overlapping],
+            "reject_reason": "該時段已核准其他借用",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "approved"
+    assert response.json()["rejected_ids"] == [loser]
+
+    rows = {
+        str(row["id"]): row
+        for row in await db.fetch(
+            "SELECT id,status,decision_reason FROM reservations"
+        )
+    }
+    assert rows[chosen]["status"] == "approved"
+    assert rows[loser]["status"] == "rejected"
+    assert rows[loser]["decision_reason"] == "該時段已核准其他借用"
+    assert rows[not_overlapping]["status"] == "pending"
+    # Both owners are told.
+    assert await db.fetchval("SELECT count(*) FROM notifications") == before + 2
+
+
+async def test_one_booking_reads_for_its_owner_and_admins(
+    api, auth, borrower, other_borrower, admin, clock
+):
+    mine = await book(api, auth, borrower, clock)
+    own = await api.get(
+        f"/api/reservations/{mine}", headers=auth.headers(borrower)
+    )
+    assert own.status_code == 200, own.text
+    assert own.json()["id"] == mine
+    assert "conflicts" not in own.json()
+
+    as_admin = await api.get(
+        f"/api/reservations/{mine}", headers=auth.headers(admin)
+    )
+    assert as_admin.status_code == 200, as_admin.text
+    assert as_admin.json()["conflicts"] == []
+
+    stranger = await api.get(
+        f"/api/reservations/{mine}", headers=auth.headers(other_borrower)
+    )
+    assert stranger.status_code == 404
+
+
+async def test_config_gives_the_return_grace(api):
+    response = await api.get("/api/config")
+    assert response.json()["return_grace_minutes"] == 30
