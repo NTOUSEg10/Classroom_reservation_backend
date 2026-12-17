@@ -3,6 +3,7 @@ served; every pending request lists the bookings it overlaps; approving can
 reject those in the same step. Also reading one booking and the grace time."""
 
 from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 import pytest
 
@@ -341,3 +342,13 @@ async def test_key_desk_lists_by_start_time_and_keeps_keys_out(
     clock.now = taipei("2026-10-13T09:00")
     assert await desk(day="2026-10-13") == [out, tomorrow]
     assert await desk() == [out, tomorrow]
+
+    # A return time means the key is back even if the status lags behind.
+    await db.execute(
+        """UPDATE reservations SET key_returned_at=$2,
+           key_returned_by=key_handed_by WHERE id=$1""",
+        UUID(out),
+        clock.now,
+    )
+    assert await desk(day="2026-10-13") == [tomorrow]
+    assert await desk() == [tomorrow]

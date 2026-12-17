@@ -693,7 +693,12 @@ def create_app(
                     f" AND r.starts_at>={arg(start)}"
                     f" AND r.starts_at<{arg(start + timedelta(days=1))}"
                 )
-            where.append(f"(r.status='checked_out' OR ({approved}))")
+            # A key with a return time is back, whatever the status says
+            # (the same check as overdue).
+            where.append(
+                "((r.status='checked_out' AND r.key_returned_at IS NULL)"
+                f" OR ({approved}))"
+            )
         condition = " WHERE " + " AND ".join(f"({part})" for part in where)
         # The review queue: urgent first (starts before the end of the next
         # working day), then first come, first served. The key desk: by start
