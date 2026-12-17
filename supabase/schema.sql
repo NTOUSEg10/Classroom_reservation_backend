@@ -179,7 +179,7 @@ GRANT SELECT ON public.profiles,public.rooms,public.reservations,public.violatio
 GRANT INSERT ON public.profiles,public.reservations,public.violations,public.notifications,public.push_subscriptions,public.audit_logs TO ntou_backend;
 GRANT UPDATE (verified,suspended) ON public.profiles TO ntou_backend;
 GRANT UPDATE ON public.reservations,public.violations,public.notifications TO ntou_backend;
-GRANT UPDATE(map_path) ON public.rooms TO ntou_backend;
+GRANT UPDATE(map_path,active) ON public.rooms TO ntou_backend;
 GRANT DELETE ON public.push_subscriptions TO ntou_backend;
 GRANT USAGE,SELECT ON SEQUENCE public.audit_logs_id_seq TO ntou_backend;
 GRANT SELECT,INSERT,UPDATE,DELETE ON public.auth_rate_limits TO ntou_backend;

@@ -63,6 +63,10 @@ class UserChange(Input):
     suspended: bool
 
 
+class RoomAvailabilityChange(Input):
+    active: bool = Field(strict=True)
+
+
 class ViolationCreate(Input):
     user_id: UUID
     reservation_id: UUID | None = None
