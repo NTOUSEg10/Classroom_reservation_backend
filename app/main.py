@@ -45,6 +45,7 @@ from .models import (
     PushSubscription,
     Register,
     ReservationCreate,
+    Role,
     Status,
     StatusChange,
     UserChange,
@@ -52,6 +53,7 @@ from .models import (
     ViolationCreate,
     ViolationResolve,
 )
+from notification_worker.overdue import RETURN_GRACE_PERIOD
 from .notification_email import (
     queue_notification_email,
     queue_reservation_decision,
@@ -490,7 +492,12 @@ def create_app(
         }
 
     @app.get("/api/rooms/{room_id}/schedule")
-    async def schedule(room_id: UUID, start: datetime, end: datetime):
+    async def schedule(
+        room_id: UUID, start: datetime, end: datetime, pending: bool = False
+    ):
+        # pending=true adds requests still under review (時段＋狀態 only), so
+        # a borrower sees a likely clash before applying; the default stays
+        # what holds the room (approved, checked_out).
         validate_interval(start, end)
         async with app.state.pool.acquire() as conn:
             if not await conn.fetchval(
@@ -500,10 +507,13 @@ def create_app(
                 raise HTTPException(404, "找不到教室")
             rows = await conn.fetch(
                 """SELECT id,starts_at,ends_at,status FROM reservations
-              WHERE room_id=$1 AND starts_at<$3 AND ends_at>$2 AND status IN ('approved','checked_out') ORDER BY starts_at""",
+              WHERE room_id=$1 AND starts_at<$3 AND ends_at>$2
+              AND (status IN ('approved','checked_out') OR ($4 AND status='pending'))
+              ORDER BY starts_at""",
                 room_id,
                 start,
                 end,
+                pending,
             )
         return {"items": [dict(r) for r in rows]}
 
@@ -599,6 +609,7 @@ def create_app(
         limit: int = Query(50, ge=1, le=100),
         offset: int = Query(0, ge=0),
         status: Status | None = None,
+        overdue: bool = False,
         user=Depends(current_user),
     ):
         owner = (
@@ -606,13 +617,24 @@ def create_app(
             if user["profile"]["role"] == "admin"
             else user["profile"]["id"]
         )
-        where = " WHERE ($1::uuid IS NULL OR r.user_id=$1) AND ($2::text IS NULL OR r.status=$2)"
+        # overdue: key handed over and not back 30 minutes after the booking
+        # ended (逾時未還): the same check and grace as the admins' reminder.
+        overdue_at = clock() - RETURN_GRACE_PERIOD if overdue else None
+        where = (
+            " WHERE ($1::uuid IS NULL OR r.user_id=$1) AND ($2::text IS NULL OR r.status=$2)"
+            " AND ($5::timestamptz IS NULL OR (r.status='checked_out'"
+            " AND r.key_returned_at IS NULL AND r.ends_at<=$5))"
+        )
         async with app.state.pool.acquire() as conn:
             async with conn.transaction(
                 isolation="repeatable_read", readonly=True
             ):
                 total = await conn.fetchval(
-                    "SELECT count(*) FROM reservations r" + where, owner, status
+                    "SELECT count(*) FROM reservations r"
+                    + where.replace("$5", "$3"),
+                    owner,
+                    status,
+                    overdue_at,
                 )
                 rows = await conn.fetch(
                     RESERVATION_SELECT
@@ -622,6 +644,7 @@ def create_app(
                     status,
                     limit,
                     offset,
+                    overdue_at,
                 )
         return {"items": [dict(r) for r in rows], "total": total}
 
@@ -731,14 +754,43 @@ def create_app(
     async def admin_users(
         limit: int = Query(50, ge=1, le=100),
         offset: int = Query(0, ge=0),
+        q: str | None = Query(None, max_length=80),
+        role: Role | None = None,
         user=Depends(current_admin),
     ):
+        # q: part of a name, email, 學號 or department, matched literally.
+        pattern = (
+            "%"
+            + q.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            + "%"
+            if q and q.strip()
+            else None
+        )
+        where = """ WHERE ($3::text IS NULL OR role=$3) AND ($4::text IS NULL
+              OR name ILIKE $4 OR email ILIKE $4 OR institutional_id ILIKE $4
+              OR department ILIKE $4)"""
         async with app.state.pool.acquire() as conn:
-            total = await conn.fetchval("SELECT count(*) FROM profiles")
+            total = await conn.fetchval(
+                "SELECT count(*) FROM profiles"
+                + where.replace("$3", "$1").replace("$4", "$2"),
+                role,
+                pattern,
+            )
+            # Open violations only, the same sum eligibility checks.
             rows = await conn.fetch(
-                "SELECT * FROM profiles ORDER BY created_at DESC,id LIMIT $1 OFFSET $2",
+                """SELECT p.*,
+                  (SELECT COALESCE(sum(v.points),0)::int FROM violations v
+                    WHERE v.user_id=p.id AND NOT v.resolved) AS violation_points
+                  FROM profiles p"""
+                + where
+                + " ORDER BY created_at DESC,id LIMIT $1 OFFSET $2",
                 limit,
                 offset,
+                role,
+                pattern,
             )
         return {"items": [dict(r) for r in rows], "total": total}
 
@@ -811,11 +863,13 @@ def create_app(
                 if not row or row["user_id"] != data.user_id:
                     raise HTTPException(422, "違規借用紀錄與借用人不符")
             profile = await conn.fetchrow(
-                "SELECT email,suspended FROM profiles WHERE id=$1 FOR UPDATE",
+                "SELECT role,email,suspended FROM profiles WHERE id=$1 FOR UPDATE",
                 data.user_id,
             )
             if not profile:
                 raise HTTPException(404, "找不到帳號")
+            if profile["role"] != "borrower":
+                raise HTTPException(422, "只能對借用人記錄違規")
             result = await conn.fetchrow(
                 """INSERT INTO violations(user_id,reservation_id,points,reason,created_by,created_at)
               VALUES($1,$2,$3,$4,$5,$6) RETURNING *""",

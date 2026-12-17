@@ -95,7 +95,7 @@ AMR 只表示 OAuth 類型，沒有 provider 名稱，因此另外要求可信 a
 2. 每個保護 API 用 Supabase get-user 驗證 Bearer 並重新查 DB profile，權限不依賴前端或過期 role claim；Google session 刷新仍由 supabase-js 管理。
 3. 申請交易先 `SELECT profiles ... FOR UPDATE`（與停權更新共用鎖），確認 active/verified/違規，檢查本人同教室的有效申請沒有時間重疊，再插入 pending。寫 audit 和 notification 同一交易，任何一步失敗全部 rollback。
 4. 審核鎖定 reservation、借用人及 room，確認角色和合法狀態；核准更新由 GiST 排他約束再防守。鎖等待有 timeout，映射成 409/503 可重試，不能返回假成功。
-5. 通知 row 在同一交易持久化，Realtime 隨 WAL 發出。背景 worker 從 DB 領取未發送訊息，呼叫 Edge Function；失敗保留 attempts/error/next_attempt_at，指數退避且可在通知中心補讀。前端 2s 補讀與重新連線補讀防止漏事件；不暴露其他人的通知。
+5. 通知 row 在同一交易持久化，Realtime 隨 WAL 發出。背景 worker 從 DB 領取未發送訊息，呼叫 Edge Function；失敗保留 attempts/error/next_attempt_at，指數退避且可在通知中心補讀。前端補讀防止漏事件：Realtime 未連上或中斷時每 2s 補讀，連上（SUBSCRIBED）後降為每 30s，分頁在背景時暫停、回到前景與重新連線時立即補讀；不暴露其他人的通知。
 6. Storage 只存校方樓層圖；private bucket 與管理員上傳策略，公開顯示用有限時 signed URL；無校方圖時同源 SVG＋位置文字仍可使用。
 
 本機真實 PostgreSQL 驗證 SQL 與 HTTP API；Supabase Auth 及 Push 的測試使用 HTTP transport fixture，不在生產提供測試登入或信任任意 token。正式 Supabase 端到端驗收另外執行。
@@ -131,32 +131,32 @@ erDiagram
 
 Prefix `/api`；JSON UTF-8；UUID；時間 ISO8601 必須附 timezone。驗證錯誤 422；未登入 401；越權 403；無資料 404；衝突 409；速率限制 429；外部服務失敗 503。錯誤格式 `{ "detail": "可理解的中文說明" }`。保護路由用 `Authorization: Bearer <Supabase access_token>`。
 
-| 方法／路由                      | Request／Response                                                                         | 權限                                          |
-| ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------- |
-| GET /health                     | `{status:"ok"}`；readiness 需 DB 可連                                                     | 公開                                          |
-| GET /config                     | `{supabase_url,supabase_publishable_key,vapid_public_key,demo_data}`（無 secret）         | 公開                                          |
-| GET /auth/identity              | `{email,onboarding_required,profile?}`；email 只來自驗證身分                              | 校園 Google Bearer；尚無 profile 也可查       |
-| POST /auth/register             | `{name,phone,department,institutional_id}` → 201 Profile；同一身分重試回原資料，不改 role | 校園 Google Bearer，限速；首次資料 onboarding |
-| POST /auth/login                | 403 `{detail:"請使用學校 Google 帳號登入"}`                                               | 舊密碼入口停用，不呼叫 password grant         |
-| GET /me                         | Profile（僅本人聯絡資訊）                                                                 | 已登入                                        |
-| POST /me/verify                 | `{institutional_id}` → Profile；證號須符合本人已填資料，Google／校園 email 不符 403       | 本人；無名冊依賴                              |
-| GET /me/eligibility             | `{eligible,verified,suspended,violation_points,reason}`                                   | 本人                                          |
-| GET /rooms                      | 可選 building/capacity/equipment；`{items:[Room]}`                                        | 公開                                          |
-| GET /rooms/availability         | `start,end,building?,capacity?,equipment?` → `{items:[Room + available]}`                 | 公開                                          |
-| GET /rooms/{id}/schedule        | `start,end` 最大 7 天 → `{items:[{id,starts_at,ends_at,status}]}`；無借用人／用途         | 公開                                          |
-| POST /reservations              | `{room_id,starts_at,ends_at,purpose,attendees,mode,request_id}` → 201 Reservation         | 已驗證 active 借用人                          |
-| GET /reservations               | `limit(1..100),offset,status?` → `{items,total}`；本人或管理員完整列表                    | 已登入                                        |
-| PATCH /reservations/{id}/status | `{status,reason?}` → Reservation                                                          | 管理員；本人僅 cancelled                      |
-| GET /admin/users                | `limit,offset` → `{items,total}`                                                          | 管理員                                        |
-| PATCH /admin/users/{id}         | `{suspended:boolean}` → Profile                                                           | 管理員；即時生效，不接受 role                 |
-| POST /admin/violations          | `{user_id,reservation_id?,points,reason}` → Violation                                     | 管理員                                        |
-| PATCH /admin/violations/{id}    | `{resolved:true}` → Violation                                                             | 管理員                                        |
-| GET /admin/violations           | `user_id?,limit=50,offset=0` → `{items,total}`；limit 1–100                               | 管理員；穩定排序，舊未結案紀錄可分頁讀取      |
-| GET /notifications              | `limit,offset` → `{items,total}`                                                          | 本人                                          |
-| PATCH /notifications/{id}/read  | `{}` → Notification                                                                       | 本人；非本人 404                              |
-| POST /push-subscriptions        | 標準 PushSubscription JSON `{endpoint,keys:{p256dh,auth}}` → 201                          | 本人                                          |
-| DELETE /push-subscriptions      | `{endpoint}` → 204                                                                        | 本人                                          |
-| POST /admin/rooms/{id}/map      | 圖檔（SVG 禁止主動內容、限制 MIME/大小）→ signed URL                                      | 管理員；Storage                               |
+| 方法／路由                      | Request／Response                                                                                                                                                                 | 權限                                          |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| GET /health                     | `{status:"ok"}`；readiness 需 DB 可連                                                                                                                                             | 公開                                          |
+| GET /config                     | `{supabase_url,supabase_publishable_key,vapid_public_key,demo_data}`（無 secret）                                                                                                 | 公開                                          |
+| GET /auth/identity              | `{email,onboarding_required,profile?}`；email 只來自驗證身分                                                                                                                      | 校園 Google Bearer；尚無 profile 也可查       |
+| POST /auth/register             | `{name,phone,department,institutional_id}` → 201 Profile；同一身分重試回原資料，不改 role                                                                                         | 校園 Google Bearer，限速；首次資料 onboarding |
+| POST /auth/login                | 403 `{detail:"請使用學校 Google 帳號登入"}`                                                                                                                                       | 舊密碼入口停用，不呼叫 password grant         |
+| GET /me                         | Profile（僅本人聯絡資訊）                                                                                                                                                         | 已登入                                        |
+| POST /me/verify                 | `{institutional_id}` → Profile；證號須符合本人已填資料，Google／校園 email 不符 403                                                                                               | 本人；無名冊依賴                              |
+| GET /me/eligibility             | `{eligible,verified,suspended,violation_points,reason}`                                                                                                                           | 本人                                          |
+| GET /rooms                      | 可選 building/capacity/equipment；`{items:[Room]}`                                                                                                                                | 公開                                          |
+| GET /rooms/availability         | `start,end,building?,capacity?,equipment?` → `{items:[Room + available]}`                                                                                                         | 公開                                          |
+| GET /rooms/{id}/schedule        | `start,end,pending?` 最大 7 天 → `{items:[{id,starts_at,ends_at,status}]}`；預設只列 approved／checked_out，`pending=true` 另列審核中（供申請前提醒可能撞期）；一律無借用人／用途 | 公開                                          |
+| POST /reservations              | `{room_id,starts_at,ends_at,purpose,attendees,mode,request_id}` → 201 Reservation                                                                                                 | 已驗證 active 借用人                          |
+| GET /reservations               | `limit(1..100),offset,status?,overdue?` → `{items,total}`；本人或管理員完整列表；`overdue=true` 只列已交付鑰匙且結束 30 分鐘後仍未歸還（逾時未還，與管理員提醒同一寬限）          | 已登入                                        |
+| PATCH /reservations/{id}/status | `{status,reason?}` → Reservation                                                                                                                                                  | 管理員；本人僅 cancelled                      |
+| GET /admin/users                | `limit,offset,q?,role?` → `{items,total}`；`q` 比對姓名、email、學號、系所（字面比對，≤80 字），`role` 為 borrower/admin；每筆附 `violation_points`（未結案違規點數合計）         | 管理員                                        |
+| PATCH /admin/users/{id}         | `{suspended:boolean}` → Profile                                                                                                                                                   | 管理員；即時生效，不接受 role                 |
+| POST /admin/violations          | `{user_id,reservation_id?,points,reason}` → Violation；對象須為借用人，否則 422                                                                                                   | 管理員                                        |
+| PATCH /admin/violations/{id}    | `{resolved:true}` → Violation                                                                                                                                                     | 管理員                                        |
+| GET /admin/violations           | `user_id?,limit=50,offset=0` → `{items,total}`；limit 1–100                                                                                                                       | 管理員；穩定排序，舊未結案紀錄可分頁讀取      |
+| GET /notifications              | `limit,offset` → `{items,total}`                                                                                                                                                  | 本人                                          |
+| PATCH /notifications/{id}/read  | `{}` → Notification                                                                                                                                                               | 本人；非本人 404                              |
+| POST /push-subscriptions        | 標準 PushSubscription JSON `{endpoint,keys:{p256dh,auth}}` → 201                                                                                                                  | 本人                                          |
+| DELETE /push-subscriptions      | `{endpoint}` → 204                                                                                                                                                                | 本人                                          |
+| POST /admin/rooms/{id}/map      | 圖檔（SVG 禁止主動內容、限制 MIME/大小）→ signed URL                                                                                                                              | 管理員；Storage                               |
 
 申請範例：
 

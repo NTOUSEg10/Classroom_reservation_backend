@@ -982,6 +982,62 @@ async def test_partial_overlap_blocked_adjacent_available_and_public_schedule_re
     )
 
 
+async def test_public_schedule_shows_pending_only_when_asked_and_redacted(
+    api, auth, borrower, other_borrower, admin
+):
+    approved = await submit(api, auth, borrower)
+    assert (
+        await api.patch(
+            f"/api/reservations/{approved['id']}/status",
+            headers=auth.headers(admin),
+            json={"status": "approved"},
+        )
+    ).status_code == 200
+    pending = await submit(
+        api,
+        auth,
+        other_borrower,
+        start="2026-10-13T14:00:00+08:00",
+        end="2026-10-13T15:00:00+08:00",
+    )
+    rejected = await submit(
+        api,
+        auth,
+        other_borrower,
+        start="2026-10-13T16:00:00+08:00",
+        end="2026-10-13T17:00:00+08:00",
+    )
+    assert (
+        await api.patch(
+            f"/api/reservations/{rejected['id']}/status",
+            headers=auth.headers(admin),
+            json={"status": "rejected", "reason": "測試拒絕"},
+        )
+    ).status_code == 200
+    week = {
+        "start": "2026-10-13T00:00:00+08:00",
+        "end": "2026-10-19T00:00:00+08:00",
+    }
+    held = await api.get(f"/api/rooms/{ROOM_ID}/schedule", params=week)
+    assert held.status_code == 200
+    assert [item["id"] for item in held.json()["items"]] == [approved["id"]]
+    asked = await api.get(
+        f"/api/rooms/{ROOM_ID}/schedule", params={**week, "pending": "true"}
+    )
+    assert asked.status_code == 200
+    items = asked.json()["items"]
+    assert {(item["id"], item["status"]) for item in items} == {
+        (approved["id"], "approved"),
+        (pending["id"], "pending"),
+    }
+    assert set(items[0]) == {"id", "starts_at", "ends_at", "status"}
+    assert (
+        "user_id" not in asked.text
+        and "purpose" not in asked.text
+        and other_borrower["email"] not in asked.text
+    )
+
+
 async def test_suspension_applies_to_existing_token_within_five_seconds(
     api, auth, borrower, admin
 ):
