@@ -610,11 +610,14 @@ def create_app(
         offset: int = Query(0, ge=0),
         status: Status | None = None,
         overdue: bool = False,
+        mine: bool = False,
         user=Depends(current_user),
     ):
+        # Borrowers only ever see their own bookings, whatever they ask for.
+        # Admins see everyone's (借用管理) unless mine (我的借用).
         owner = (
             None
-            if user["profile"]["role"] == "admin"
+            if user["profile"]["role"] == "admin" and not mine
             else user["profile"]["id"]
         )
         # overdue: key handed over and not back 30 minutes after the booking
