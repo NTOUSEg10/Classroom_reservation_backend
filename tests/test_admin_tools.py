@@ -2,6 +2,7 @@
 violations and the overdue-key filter."""
 
 from datetime import datetime, timedelta
+from uuid import UUID
 
 import pytest
 
@@ -70,7 +71,7 @@ async def test_admin_user_search_by_text_and_role(
 
 
 async def test_overdue_lists_keys_not_back_after_the_booking(
-    api, auth, borrower, admin, clock
+    api, db, auth, borrower, admin, clock
 ):
     headers = auth.headers(admin)
     created = await api.post(
@@ -110,6 +111,23 @@ async def test_overdue_lists_keys_not_back_after_the_booking(
     )
     assert after.json()["total"] == 1
     assert [item["id"] for item in after.json()["items"]] == [booking["id"]]
+
+    # A key on record as back counts as returned even if the status lags,
+    # the same check the admins' reminder uses.
+    await db.execute(
+        "UPDATE reservations SET key_returned_at=$2,key_returned_by=$3 WHERE id=$1",
+        UUID(booking["id"]),
+        clock.now,
+        UUID(admin["id"]),
+    )
+    recorded = await api.get(
+        "/api/reservations", headers=headers, params={"overdue": "true"}
+    )
+    assert recorded.json() == {"items": [], "total": 0}
+    await db.execute(
+        "UPDATE reservations SET key_returned_at=NULL,key_returned_by=NULL WHERE id=$1",
+        UUID(booking["id"]),
+    )
 
     returned = await api.patch(
         f"/api/reservations/{booking['id']}/status",

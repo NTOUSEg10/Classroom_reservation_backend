@@ -618,11 +618,12 @@ def create_app(
             else user["profile"]["id"]
         )
         # overdue: key handed over and not back 30 minutes after the booking
-        # ended (逾時未還), the same grace the admins' reminder waits.
+        # ended (逾時未還): the same check and grace as the admins' reminder.
         overdue_at = clock() - RETURN_GRACE_PERIOD if overdue else None
         where = (
             " WHERE ($1::uuid IS NULL OR r.user_id=$1) AND ($2::text IS NULL OR r.status=$2)"
-            " AND ($5::timestamptz IS NULL OR (r.status='checked_out' AND r.ends_at<=$5))"
+            " AND ($5::timestamptz IS NULL OR (r.status='checked_out'"
+            " AND r.key_returned_at IS NULL AND r.ends_at<=$5))"
         )
         async with app.state.pool.acquire() as conn:
             async with conn.transaction(
