@@ -151,11 +151,17 @@ def create_app(
         )
         tasks = []
         if settings.enable_notification_worker and app.state.pool:
+            from notification_worker.expired import run_expiry
             from notification_worker.overdue import run_overdue_reminders
 
             tasks.append(
                 asyncio.create_task(
                     run_overdue_reminders(app.state.pool, clock=clock)
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    run_expiry(app.state.pool, settings, clock=clock)
                 )
             )
         if (
@@ -774,6 +780,13 @@ def create_app(
                     raise HTTPException(409, "教室暫停借用")
                 if row["ends_at"] <= now:
                     raise HTTPException(409, "借用時段已結束，無法核准")
+                # The same point the worker cancels it at (notification_worker
+                # .expired): a scheduled request may not be approved once it
+                # has started.
+                if row["mode"] == "scheduled" and row["starts_at"] <= now:
+                    raise HTTPException(
+                        409, "申請已逾期（借用已開始），無法核准"
+                    )
                 if await conn.fetchval(
                     """SELECT EXISTS(SELECT 1 FROM reservations WHERE room_id=$1 AND id<>$2
                   AND status IN ('approved','checked_out') AND starts_at<$4 AND ends_at>$3)""",

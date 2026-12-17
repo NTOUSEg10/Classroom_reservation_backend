@@ -298,7 +298,9 @@ async def test_key_desk_lists_by_start_time_and_keeps_keys_out(
         auth,
         borrower,
         clock,
-        start="2026-10-12T10:00:00+08:00",
+        # Not started yet (approval closes at the start); the key may go
+        # out from 09:55.
+        start="2026-10-12T10:10:00+08:00",
         end="2026-10-12T11:00:00+08:00",
     )
     await book(  # still pending: not the key desk's
