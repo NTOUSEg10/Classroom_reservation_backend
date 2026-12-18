@@ -53,6 +53,7 @@ from .database import (
 )
 from .models import (
     BatchReject,
+    BatchSelection,
     PushDelete,
     PushSubscription,
     Register,
@@ -828,34 +829,9 @@ def create_app(
                 if data.status != "approved":
                     raise HTTPException(422, "只有核准時可一併拒絕其他申請")
                 validate_transition("pending", "rejected", data.reject_reason)
-            profile = await conn.fetchrow(
-                "SELECT * FROM profiles WHERE id=$1 FOR UPDATE", row["user_id"]
-            )
-            room = await conn.fetchrow(
-                "SELECT * FROM rooms WHERE id=$1 FOR UPDATE", row["room_id"]
-            )
+            profile, room = await lock_review_parties(conn, row)
             if data.status == "approved":
-                ensure_eligible(profile, await points_for(conn, profile["id"]))
-                if not room["active"]:
-                    raise HTTPException(409, "教室暫停借用")
-                if row["ends_at"] <= now:
-                    raise HTTPException(409, "借用時段已結束，無法核准")
-                # The same point the worker cancels it at (notification_worker
-                # .expired): a scheduled request may not be approved once it
-                # has started.
-                if row["mode"] == "scheduled" and row["starts_at"] <= now:
-                    raise HTTPException(
-                        409, "申請已逾期（借用已開始），無法核准"
-                    )
-                if await conn.fetchval(
-                    """SELECT EXISTS(SELECT 1 FROM reservations WHERE room_id=$1 AND id<>$2
-                  AND status IN ('approved','checked_out') AND starts_at<$4 AND ends_at>$3)""",
-                    row["room_id"],
-                    row["id"],
-                    row["starts_at"],
-                    row["ends_at"],
-                ):
-                    raise HTTPException(409, "此教室時段已被核准借用")
+                await validate_approval(conn, row, profile, room, now)
             if data.status == "checked_out" and (
                 now < row["starts_at"] - timedelta(minutes=15)
                 or now >= row["ends_at"]
@@ -915,6 +891,86 @@ def create_app(
                 "SELECT DISTINCT building FROM rooms ORDER BY building"
             )
         return {"items": [row["building"] for row in rows]}
+
+    async def lock_review_parties(conn, row):
+        profile = await conn.fetchrow(
+            "SELECT * FROM profiles WHERE id=$1 FOR UPDATE", row["user_id"]
+        )
+        room = await conn.fetchrow(
+            "SELECT * FROM rooms WHERE id=$1 FOR UPDATE", row["room_id"]
+        )
+        return profile, room
+
+    async def validate_approval(conn, row, profile, room, now):
+        ensure_eligible(profile, await points_for(conn, profile["id"]))
+        if not room["active"]:
+            raise HTTPException(409, "教室暫停借用")
+        if row["ends_at"] <= now:
+            raise HTTPException(409, "借用時段已結束，無法核准")
+        # Match the expiry worker's cutoff for scheduled reservations.
+        if row["mode"] == "scheduled" and row["starts_at"] <= now:
+            raise HTTPException(409, "申請已逾期（借用已開始），無法核准")
+        if await conn.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM reservations WHERE room_id=$1 AND id<>$2
+              AND status IN ('approved','checked_out') AND starts_at<$4 AND ends_at>$3)""",
+            row["room_id"],
+            row["id"],
+            row["starts_at"],
+            row["ends_at"],
+        ):
+            raise HTTPException(409, "此教室時段已被核准借用")
+
+    @app.post("/api/admin/reservations/batch-approve")
+    async def batch_approve(data: BatchSelection, user=Depends(current_admin)):
+        approved_ids = []
+        async with transaction(app.state.pool) as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM reservations
+                   WHERE id=ANY($1::uuid[]) AND status='pending'
+                   ORDER BY id FOR UPDATE""",
+                sorted(data.reservation_ids),
+            )
+            skipped = [
+                {"id": identifier, "reason": "申請已處理或找不到"}
+                for identifier in sorted(
+                    data.reservation_ids.difference(row["id"] for row in rows)
+                )
+            ]
+            # Do not let the batch order choose a winner for the administrator.
+            ends_by_room = {}
+            for row in sorted(rows, key=lambda item: item["starts_at"]):
+                previous_end = ends_by_room.get(row["room_id"])
+                if previous_end is not None and row["starts_at"] < previous_end:
+                    raise HTTPException(
+                        409, "所選申請有同教室時段重疊，請先取消勾選"
+                    )
+                ends_by_room[row["room_id"]] = row["ends_at"]
+
+            for row in rows:
+                try:
+                    async with conn.transaction():
+                        profile, room = await lock_review_parties(conn, row)
+                        now = clock()
+                        await validate_approval(conn, row, profile, room, now)
+                        await apply_status(
+                            conn,
+                            row,
+                            room["name"],
+                            profile["email"],
+                            "approved",
+                            None,
+                            user["profile"],
+                            now,
+                        )
+                except HTTPException as cause:
+                    skipped.append({"id": row["id"], "reason": cause.detail})
+                except asyncpg.ExclusionViolationError:
+                    skipped.append(
+                        {"id": row["id"], "reason": "此教室時段已被核准借用"}
+                    )
+                else:
+                    approved_ids.append(row["id"])
+        return {"approved_ids": approved_ids, "skipped": skipped}
 
     @app.post("/api/admin/reservations/batch-reject")
     async def batch_reject(data: BatchReject, user=Depends(current_admin)):

@@ -62,7 +62,11 @@ class StatusChange(Input):
     reject_reason: str | None = Field(default=None, max_length=500)
 
 
-class BatchReject(Input):
+class BatchSelection(Input):
+    reservation_ids: set[UUID] = Field(min_length=1, max_length=100)
+
+
+class BatchReject(BatchSelection):
     reservation_ids: set[UUID] = Field(min_length=2, max_length=100)
     reason: str = Field(min_length=2, max_length=500)
 

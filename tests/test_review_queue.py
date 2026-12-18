@@ -340,6 +340,106 @@ async def test_batch_reject_uses_one_reason_and_skips_processed_requests(
     )
 
 
+async def test_batch_approve_leaves_every_request_pending_when_selection_overlaps(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    first = await book(api, auth, borrower, clock)
+    second = await book(api, auth, other_borrower, clock)
+    adjacent = await book(
+        api,
+        auth,
+        borrower,
+        clock,
+        start="2026-10-13T12:00:00+08:00",
+        end="2026-10-13T14:00:00+08:00",
+    )
+    path = "/api/admin/reservations/batch-approve"
+    response = await api.post(
+        path,
+        headers=auth.headers(admin),
+        json={"reservation_ids": [second, adjacent, first]},
+    )
+    assert response.status_code == 409, response.text
+    assert "請先取消勾選" in response.json()["detail"]
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM reservations WHERE status='pending'"
+        )
+        == 3
+    )
+
+    resolved = await api.post(
+        path,
+        headers=auth.headers(admin),
+        json={"reservation_ids": [first, adjacent]},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert set(resolved.json()["approved_ids"]) == {first, adjacent}
+    assert resolved.json()["skipped"] == []
+    assert (
+        await db.fetchval(
+            "SELECT status FROM reservations WHERE id=$1", UUID(second)
+        )
+        == "pending"
+    )
+
+
+async def test_batch_approve_accepts_one_remaining_selection(
+    api, auth, borrower, admin, clock
+):
+    booking = await book(api, auth, borrower, clock)
+    response = await api.post(
+        "/api/admin/reservations/batch-approve",
+        headers=auth.headers(admin),
+        json={"reservation_ids": [booking]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"approved_ids": [booking], "skipped": []}
+
+
+async def test_batch_approve_reports_unavailable_items_and_applies_valid_ones(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    held = await book(api, auth, borrower, clock)
+    overlap = await book(api, auth, other_borrower, clock)
+    free = await book(
+        api,
+        auth,
+        other_borrower,
+        clock,
+        start="2026-10-13T14:00:00+08:00",
+        end="2026-10-13T16:00:00+08:00",
+    )
+    admin_headers = auth.headers(admin)
+    assert (
+        await api.patch(
+            f"/api/reservations/{held}/status",
+            headers=admin_headers,
+            json={"status": "approved"},
+        )
+    ).status_code == 200
+    path = "/api/admin/reservations/batch-approve"
+    payload = {"reservation_ids": [held, overlap, free]}
+    assert (
+        await api.post(path, headers=auth.headers(borrower), json=payload)
+    ).status_code == 403
+    response = await api.post(path, headers=admin_headers, json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["approved_ids"] == [free]
+    assert {
+        item["id"]: item["reason"] for item in response.json()["skipped"]
+    } == {held: "申請已處理或找不到", overlap: "此教室時段已被核准借用"}
+    assert (
+        await db.fetchval(
+            "SELECT status FROM reservations WHERE id=$1", UUID(overlap)
+        )
+        == "pending"
+    )
+    assert await db.fetchval(
+        "SELECT reviewed_by FROM reservations WHERE id=$1", UUID(free)
+    ) == UUID(admin["id"])
+
+
 async def test_one_booking_reads_for_its_owner_and_admins(
     api, auth, borrower, other_borrower, admin, clock
 ):
