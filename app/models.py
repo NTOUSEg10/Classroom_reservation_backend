@@ -12,6 +12,7 @@ Status = Literal[
     "pending", "approved", "rejected", "cancelled", "checked_out", "completed"
 ]
 Role = Literal["borrower", "admin"]
+KeyState = Literal["awaiting_pickup", "unreturned", "overdue"]
 
 
 class Input(BaseModel):

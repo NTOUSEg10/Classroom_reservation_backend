@@ -54,6 +54,7 @@ from .database import (
 from .models import (
     BatchReject,
     BatchSelection,
+    KeyState,
     PushDelete,
     PushSubscription,
     Register,
@@ -687,6 +688,7 @@ def create_app(
         status: Status | None = None,
         overdue: bool = False,
         keys: bool = False,
+        key_state: KeyState | None = None,
         day: date | None = None,
         mine: bool = False,
         building: str | None = Query(None, max_length=120),
@@ -740,19 +742,28 @@ def create_app(
                 f" AND r.ends_at<={arg(now - RETURN_GRACE_PERIOD)}"
             )
         if keys:
-            approved = f"r.status='approved' AND r.ends_at>{arg(now)}"
-            if day is not None:
-                start = datetime.combine(day, time(), TAIPEI)
-                approved += (
-                    f" AND r.starts_at>={arg(start)}"
-                    f" AND r.starts_at<{arg(start + timedelta(days=1))}"
-                )
             # A key with a return time is back, whatever the status says
             # (the same check as overdue).
-            where.append(
-                "((r.status='checked_out' AND r.key_returned_at IS NULL)"
-                f" OR ({approved}))"
-            )
+            outstanding = "r.status='checked_out' AND r.key_returned_at IS NULL"
+            if key_state in {"unreturned", "overdue"}:
+                cutoff_operator = "<=" if key_state == "overdue" else ">"
+                where.append(
+                    f"{outstanding} AND r.ends_at{cutoff_operator}"
+                    f"{arg(now - RETURN_GRACE_PERIOD)}"
+                )
+            else:
+                approved = f"r.status='approved' AND r.ends_at>{arg(now)}"
+                if day is not None:
+                    start = datetime.combine(day, time(), TAIPEI)
+                    approved += (
+                        f" AND r.starts_at>={arg(start)}"
+                        f" AND r.starts_at<{arg(start + timedelta(days=1))}"
+                    )
+                where.append(
+                    approved
+                    if key_state == "awaiting_pickup"
+                    else f"({outstanding}) OR ({approved})"
+                )
         condition = " WHERE " + " AND ".join(f"({part})" for part in where)
         # The review queue: urgent first (starts before the end of the next
         # working day), then first come, first served. The key desk: by start

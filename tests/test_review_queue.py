@@ -530,6 +530,16 @@ async def test_key_desk_lists_by_start_time_and_keeps_keys_out(
 
     assert await desk(day="2026-10-12") == [out, later_today]
     assert await desk() == [out, later_today, tomorrow]
+    assert await desk(key_state="awaiting_pickup") == [later_today, tomorrow]
+    assert await desk(day="2026-10-12", key_state="awaiting_pickup") == [
+        later_today
+    ]
+    clock.now = taipei("2026-10-12T11:29")
+    assert await desk(key_state="unreturned") == [out]
+    assert await desk(key_state="overdue") == []
+    clock.now = taipei("2026-10-12T11:30")
+    assert await desk(key_state="unreturned") == []
+    assert await desk(key_state="overdue") == [out]
     assert await desk(day="2026-10-12", limit=1, offset=1) == [later_today]
     paged = await api.get(
         "/api/reservations",
@@ -552,3 +562,4 @@ async def test_key_desk_lists_by_start_time_and_keeps_keys_out(
     )
     assert await desk(day="2026-10-13") == [tomorrow]
     assert await desk() == [tomorrow]
+    assert await desk(key_state="overdue") == []
