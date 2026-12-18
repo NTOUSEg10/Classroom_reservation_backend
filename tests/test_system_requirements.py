@@ -1,6 +1,7 @@
 """System tests for FR-001～FR-012 and NFR-001/002/006.
 
-Each test is named after its case in the STD (測試文件) so a failure here
+Each test is named after its case in the STD (測試文件): test_fr_tcXXX is
+CRS-FR-TC-XXX and test_nfr_tcXXX is CRS-NFR-TC-XXX, so a failure here
 points straight at the requirement it breaks. The clock is fixed at
 2026-10-12 10:00 (Taipei), so "tomorrow" below means 2026-10-13.
 """
@@ -75,7 +76,7 @@ async def add_violation_points(db, user, admin, points):
 # FR-001 角色權限
 
 
-async def test_tc001_borrower_cannot_open_admin_pages(api, auth, borrower):
+async def test_fr_tc001_borrower_cannot_open_admin_pages(api, auth, borrower):
     for path in (
         "/api/admin/users",
         "/api/admin/violations",
@@ -85,7 +86,7 @@ async def test_tc001_borrower_cannot_open_admin_pages(api, auth, borrower):
         assert response.status_code == 403, path
 
 
-async def test_tc002_admin_can_open_admin_pages(api, auth, admin):
+async def test_fr_tc002_admin_can_open_admin_pages(api, auth, admin):
     for path in (
         "/api/admin/users",
         "/api/admin/violations",
@@ -108,7 +109,7 @@ def onboarding(**changes):
     }
 
 
-async def test_tc003_first_login_creates_a_verified_profile(api, auth):
+async def test_fr_tc003_first_login_creates_a_verified_profile(api, auth):
     user = auth.add_user("first-login@email.ntou.edu.tw")
     headers = auth.headers(user)
     identity = await api.get("/api/auth/identity", headers=headers)
@@ -138,7 +139,7 @@ async def test_tc003_first_login_creates_a_verified_profile(api, auth):
         ("name", "   "),  # 空白
     ],
 )
-async def test_tc004_onboarding_rejects_bad_formats(
+async def test_fr_tc004_onboarding_rejects_bad_formats(
     api, db, auth, field, value
 ):
     user = auth.add_user("bad-format@email.ntou.edu.tw")
@@ -154,7 +155,7 @@ async def test_tc004_onboarding_rejects_bad_formats(
 # FR-003 查詢可用教室 / FR-016 重疊判定
 
 
-async def test_tc005_search_marks_an_approved_room_unavailable(
+async def test_fr_tc005_search_marks_an_approved_room_unavailable(
     api, auth, borrower, admin
 ):
     reservation = await booked(api, auth, borrower)
@@ -172,7 +173,7 @@ async def test_tc005_search_marks_an_approved_room_unavailable(
     assert rooms == {str(ROOM_ID): False}
 
 
-async def test_tc006_back_to_back_slot_is_still_available(
+async def test_fr_tc006_back_to_back_slot_is_still_available(
     api, auth, borrower, admin
 ):
     reservation = await booked(api, auth, borrower)
@@ -184,7 +185,7 @@ async def test_tc006_back_to_back_slot_is_still_available(
 # FR-004 提出借用申請
 
 
-async def test_tc007_new_request_is_pending(api, auth, borrower):
+async def test_fr_tc007_new_request_is_pending(api, auth, borrower):
     reservation = await booked(
         api, auth, borrower, "14:00", "16:00", attendees=20, purpose="讀書會"
     )
@@ -200,7 +201,7 @@ async def test_tc007_new_request_is_pending(api, auth, borrower):
         ("17:01", False),  # 8 小時 1 分
     ],
 )
-async def test_tc008_booking_length_boundaries(
+async def test_fr_tc008_booking_length_boundaries(
     api, auth, borrower, end, accepted
 ):
     response = await book(api, auth, borrower, "09:00", end)
@@ -215,7 +216,7 @@ async def test_tc008_booking_length_boundaries(
     "attendees,accepted",
     [(ROOM_CAPACITY, True), (ROOM_CAPACITY + 1, False)],
 )
-async def test_tc009_attendees_cannot_exceed_capacity(
+async def test_fr_tc009_attendees_cannot_exceed_capacity(
     api, auth, borrower, attendees, accepted
 ):
     response = await book(api, auth, borrower, attendees=attendees)
@@ -235,7 +236,7 @@ async def test_tc009_attendees_cannot_exceed_capacity(
         ("21:30", "22:30", False),
     ],
 )
-async def test_tc010_only_within_opening_hours(
+async def test_fr_tc010_only_within_opening_hours(
     api, auth, borrower, start, end, accepted
 ):
     response = await book(api, auth, borrower, start, end)
@@ -246,7 +247,7 @@ async def test_tc010_only_within_opening_hours(
         assert response.json()["detail"] == "教室開放時間為同日 08:00–22:00"
 
 
-async def test_tc011_taken_slot_can_still_be_requested(
+async def test_fr_tc011_taken_slot_can_still_be_requested(
     api, auth, borrower, other_borrower, admin
 ):
     taken = await booked(api, auth, other_borrower)
@@ -258,7 +259,7 @@ async def test_tc011_taken_slot_can_still_be_requested(
 # FR-005 審核借用申請 / FR-018 核准衝突
 
 
-async def test_tc012_admin_approves_a_request(api, auth, borrower, admin):
+async def test_fr_tc012_admin_approves_a_request(api, auth, borrower, admin):
     reservation = await booked(api, auth, borrower)
     response = await set_status(api, auth, admin, reservation["id"], "approved")
     assert response.status_code == 200, response.text
@@ -268,7 +269,7 @@ async def test_tc012_admin_approves_a_request(api, auth, borrower, admin):
 @pytest.mark.parametrize(
     "reason,accepted", [("", False), ("滿", False), ("時段已有活動", True)]
 )
-async def test_tc013_rejecting_needs_a_reason(
+async def test_fr_tc013_rejecting_needs_a_reason(
     api, auth, borrower, admin, reason, accepted
 ):
     reservation = await booked(api, auth, borrower)
@@ -289,7 +290,7 @@ async def test_tc013_rejecting_needs_a_reason(
         )
 
 
-async def test_tc014_second_overlapping_approval_fails(
+async def test_fr_tc014_second_overlapping_approval_fails(
     api, auth, borrower, other_borrower, admin
 ):
     first = await booked(api, auth, borrower)
@@ -307,7 +308,7 @@ async def test_tc014_second_overlapping_approval_fails(
 # FR-006 修改借用狀態
 
 
-async def test_tc015_admin_cancels_an_approved_booking(
+async def test_fr_tc015_admin_cancels_an_approved_booking(
     api, auth, borrower, admin
 ):
     reservation = await booked(api, auth, borrower)
@@ -321,7 +322,7 @@ async def test_tc015_admin_cancels_an_approved_booking(
     )
 
 
-async def test_tc016_rejected_booking_cannot_be_approved(
+async def test_fr_tc016_rejected_booking_cannot_be_approved(
     api, auth, borrower, admin
 ):
     reservation = await booked(api, auth, borrower)
@@ -344,7 +345,7 @@ async def test_only_admins_change_status(api, auth, borrower):
 # FR-007 記錄鑰匙借還
 
 
-async def test_tc017_key_handover_and_return(
+async def test_fr_tc017_key_handover_and_return(
     api, db, auth, clock, borrower, admin
 ):
     reservation = await booked(api, auth, borrower)
@@ -379,7 +380,7 @@ async def test_tc017_key_handover_and_return(
         ("12:00", False),  # 已結束
     ],
 )
-async def test_tc018_key_handover_window(
+async def test_fr_tc018_key_handover_window(
     api, auth, clock, borrower, admin, moment, accepted
 ):
     reservation = await booked(api, auth, borrower)
@@ -401,7 +402,7 @@ async def test_tc018_key_handover_window(
 # FR-008 查看借用紀錄
 
 
-async def test_tc019_borrower_sees_only_own_records(
+async def test_fr_tc019_borrower_sees_only_own_records(
     api, auth, borrower, other_borrower, admin
 ):
     pending = await booked(api, auth, borrower, "08:00", "09:00")
@@ -429,14 +430,14 @@ async def test_tc019_borrower_sees_only_own_records(
 # FR-009 登入失敗 / FR-010 申請前驗證
 
 
-async def test_tc021_non_campus_google_account_is_refused(api, db, auth):
+async def test_fr_tc021_non_campus_google_account_is_refused(api, db, auth):
     user = auth.add_user("someone@gmail.com")
     response = await api.get("/api/auth/identity", headers=auth.headers(user))
     assert response.status_code == 403
     assert await db.fetchval("SELECT count(*) FROM profiles") == 0
 
 
-async def test_tc022_booking_without_login_is_refused(api, db):
+async def test_fr_tc022_booking_without_login_is_refused(api, db):
     response = await api.post(
         "/api/reservations",
         json=booking_payload(start=at("10:00"), end=at("12:00")),
@@ -448,7 +449,7 @@ async def test_tc022_booking_without_login_is_refused(api, db):
 # FR-011 取消借用申請
 
 
-async def test_tc023_cancelling_frees_the_slot(api, auth, borrower, admin):
+async def test_fr_tc023_cancelling_frees_the_slot(api, auth, borrower, admin):
     reservation = await booked(api, auth, borrower)
     await set_status(api, auth, admin, reservation["id"], "approved")
     assert (await room_available(api, "10:00", "12:00"))[str(ROOM_ID)] is False
@@ -460,7 +461,7 @@ async def test_tc023_cancelling_frees_the_slot(api, auth, borrower, admin):
     assert (await room_available(api, "10:00", "12:00"))[str(ROOM_ID)] is True
 
 
-async def test_tc024_started_booking_cannot_be_cancelled_by_borrower(
+async def test_fr_tc024_started_booking_cannot_be_cancelled_by_borrower(
     api, auth, clock, borrower, admin
 ):
     reservation = await booked(api, auth, borrower)
@@ -490,7 +491,7 @@ async def test_borrower_cannot_cancel_someone_elses_booking(
     strict=True,
     reason="FR-012 尚未實作：後端沒有修改個人資料的 API（缺失報告 005）",
 )
-async def test_tc025_borrower_updates_name_and_phone(api, auth, borrower):
+async def test_fr_tc025_borrower_updates_name_and_phone(api, auth, borrower):
     response = await api.patch(
         "/api/me",
         headers=auth.headers(borrower),
@@ -511,7 +512,7 @@ async def elapsed(request) -> float:
     return time.perf_counter() - started
 
 
-async def test_tc027_search_and_week_view_answer_within_2_seconds(api):
+async def test_nfr_tc001_search_and_week_view_answer_within_2_seconds(api):
     for _ in range(10):
         search = api.get(
             "/api/rooms/availability",
@@ -532,7 +533,7 @@ async def test_tc027_search_and_week_view_answer_within_2_seconds(api):
         )
 
 
-async def test_tc028_submitting_a_request_answers_within_2_seconds(
+async def test_nfr_tc002_submitting_a_request_answers_within_2_seconds(
     api, auth, borrower
 ):
     for hour in range(8, 18):
@@ -540,7 +541,7 @@ async def test_tc028_submitting_a_request_answers_within_2_seconds(
         assert await elapsed(request) < 2
 
 
-async def test_tc031_violation_check_answers_within_half_a_second(
+async def test_nfr_tc005_violation_check_answers_within_half_a_second(
     api, db, auth, borrower, admin
 ):
     await add_violation_points(db, borrower, admin, 2)
@@ -557,7 +558,7 @@ async def test_tc031_violation_check_answers_within_half_a_second(
     assert eligibility.json()["eligible"] is False
 
 
-async def test_tc031_resolved_violations_do_not_count(
+async def test_nfr_tc005_resolved_violations_do_not_count(
     api, db, auth, borrower, admin
 ):
     await add_violation_points(db, borrower, admin, 3)
