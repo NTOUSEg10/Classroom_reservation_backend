@@ -1,0 +1,76 @@
+# Academic units and study options transcribed from the supplied organization chart.
+# Units without listed study options can still be selected by faculty and staff.
+STAFF_PROGRAM = "不適用（教職員）"
+
+BACHELOR = "學士班"
+MASTER = "碩士班"
+DOCTORATE = "博士班"
+IN_SERVICE = "碩士在職專班"
+
+DEPARTMENT_PROGRAMS = {
+    "商船學系": (BACHELOR, "學士後商船學士學位學程", MASTER, IN_SERVICE),
+    "航運管理學系": (
+        BACHELOR,
+        "進修學士班（資訊管理組）",
+        "進修學士班（航運管理組）",
+        "進修學士班（物流管理組）",
+        MASTER,
+        IN_SERVICE,
+        DOCTORATE,
+        "國際物流管理碩士在職專班",
+    ),
+    "運輸科學系": (BACHELOR, MASTER, "運輸與供應鏈管理碩士在職專班"),
+    "輪機工程學系": (
+        BACHELOR,
+        "學士班（動力工程組）",
+        "學士班（能源應用組）",
+        "學士後輪機學士學位學程",
+        MASTER,
+        IN_SERVICE,
+        DOCTORATE,
+    ),
+    "海洋經營管理學士學位學程": (BACHELOR,),
+    "食品科學系": (
+        BACHELOR,
+        "學士班（食品科學組）",
+        "學士班（生物科技組）",
+        "進修學士班",
+        MASTER,
+        IN_SERVICE,
+        DOCTORATE,
+    ),
+    "水產養殖學系": (BACHELOR, MASTER, DOCTORATE),
+    "生命科學暨生物科技學系": (BACHELOR, MASTER, DOCTORATE),
+    "海洋生物研究所": (MASTER, DOCTORATE),
+    "食品安全與風險管理研究所": (),
+    "海洋生物科技博士學位學程": (DOCTORATE,),
+    "海洋生物科技學士學位學程": (BACHELOR,),
+    "食品安全管理碩士在職學位學程": (IN_SERVICE,),
+    "環境生物與漁業科學學系": (BACHELOR, MASTER, IN_SERVICE, DOCTORATE),
+    "海洋環境資訊系": (BACHELOR, MASTER, IN_SERVICE, DOCTORATE),
+    "地球科學研究所": (MASTER, DOCTORATE),
+    "海洋事務與資源管理研究所": (MASTER,),
+    "海洋環境與生態研究所": (MASTER,),
+    "海洋資源與環境變遷博士學位學程": (DOCTORATE,),
+    "機械與機電工程學系": (BACHELOR, MASTER, DOCTORATE),
+    "系統工程暨造船學系": (BACHELOR, MASTER, DOCTORATE),
+    "河海工程學系": (BACHELOR, MASTER, IN_SERVICE, DOCTORATE),
+    "海洋工程科技博士學位學程": (DOCTORATE,),
+    "海洋工程科技學士學位學程": (BACHELOR,),
+    "電機工程學系": (BACHELOR, MASTER, IN_SERVICE, DOCTORATE),
+    "資訊工程學系": (BACHELOR, MASTER, IN_SERVICE, DOCTORATE),
+    "通訊與導航工程學系": (BACHELOR, MASTER),
+    "光電與材料科技學系": (BACHELOR, MASTER, DOCTORATE),
+    "光電與材料科技學士學位學程（107 學年度停招）": (BACHELOR,),
+    "應用經濟研究所": (MASTER,),
+    "教育研究所": (MASTER, IN_SERVICE),
+    "海洋文化研究所": (MASTER,),
+    "應用英語研究所": (MASTER,),
+    "師資培育中心": (),
+    "人文社會教學研究中心": (),
+    "海洋文創設計產業學士學位學程": (BACHELOR,),
+    "海洋觀光管理學士學位學程": (BACHELOR,),
+    "海洋法律研究所": (MASTER, IN_SERVICE, DOCTORATE),
+    "海洋法政學士學位學程": (BACHELOR,),
+    "海洋政策碩士學位學程": (MASTER,),
+}
