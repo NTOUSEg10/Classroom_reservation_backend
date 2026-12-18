@@ -260,7 +260,7 @@ AS $$
   ), occurrences AS (
     SELECT (dates.day + s.starts) AT TIME ZONE 'Asia/Taipei' AS starts_at,
            (dates.day + s.ends) AT TIME ZONE 'Asia/Taipei' AS ends_at,
-           s.title
+           dates.day,s.term,s.code,s.title
     FROM dates
     JOIN public.course_schedule_terms t
       ON dates.day BETWEEN t.first_day AND t.last_day
@@ -268,11 +268,23 @@ AS $$
     JOIN public.course_schedule_slots s
       ON s.term=t.term AND s.room_code=upper(btrim(p_room_code))
       AND s.weekday=extract(isodow from dates.day)
+  ), merged_courses AS (
+    -- Extend each period just for grouping so adjacent class breaks merge.
+    SELECT o.title,range_agg(tstzrange(o.starts_at,o.ends_at+interval '10 minutes','[]')) AS periods
+    FROM occurrences o
+    GROUP BY o.day,o.term,o.code,o.title
+  ), blocks AS (
+    SELECT lower(block.period) AS starts_at,
+           upper(block.period)-interval '10 minutes' AS ends_at,
+           course.title
+    FROM merged_courses course
+    CROSS JOIN LATERAL unnest(course.periods) AS block(period)
   )
-  SELECT o.starts_at,o.ends_at,string_agg(DISTINCT o.title,'／' ORDER BY o.title)
-  FROM occurrences o
-  WHERE o.starts_at<p_end AND o.ends_at>p_start
-  GROUP BY o.starts_at,o.ends_at
+  -- Filter the finished blocks, so a query wholly inside a class break is occupied too.
+  SELECT b.starts_at,b.ends_at,string_agg(DISTINCT b.title,'／' ORDER BY b.title)
+  FROM blocks b
+  WHERE b.starts_at<p_end AND b.ends_at>p_start
+  GROUP BY b.starts_at,b.ends_at
 $$;
 REVOKE ALL ON FUNCTION public.room_course_blocks(text,timestamptz,timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.room_course_blocks(text,timestamptz,timestamptz) TO ntou_backend;

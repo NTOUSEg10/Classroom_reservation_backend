@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 
 from app import main
 from app.course_source import CourseSlot, CourseSnapshot, CourseTermUnavailable
-from tests.harness import ROOM_ID, booking_payload
+from tests.harness import ROOM_ID, ROOT, booking_payload
 
 
 SYNC = "/api/admin/rooms/course-schedule/sync"
@@ -121,3 +121,85 @@ async def test_resync_updates_the_term_and_preserves_the_previous_success_on_fai
     assert datetime.fromisoformat(
         schedule.json()["courses"][0]["starts_at"]
     ) == (datetime.fromisoformat("2027-02-22T09:20:00+08:00"))
+
+
+async def test_adjacent_periods_share_a_block_across_the_short_break(
+    api, db, admin, auth, monkeypatch
+):
+    await db.execute("UPDATE rooms SET code='104B' WHERE id=$1", ROOM_ID)
+    title = "蛋白質體學於食品科學之應用"
+    monkeypatch.setattr(
+        main,
+        "fetch_courses",
+        AsyncMock(
+            return_value=CourseSnapshot(
+                (
+                    CourseSlot("104B", 1, 7, "M32015XX", "食品科學導論"),
+                    CourseSlot("104B", 1, 8, "M32015XO", title),
+                    CourseSlot("104B", 1, 9, "M32015XO", title),
+                    CourseSlot("104B", 1, 10, "M32015XO", title),
+                    CourseSlot("104B", 2, 6, "M32015XO", title),
+                    CourseSlot("104B", 2, 7, "M32015XO", title),
+                    CourseSlot("104B", 2, 8, "M32015XO", title),
+                ),
+                0,
+            )
+        ),
+    )
+    result = await api.post(SYNC, headers=auth.headers(admin), json=TERM)
+    assert result.status_code == 200, result.text
+
+    schedule = f"/api/rooms/{ROOM_ID}/schedule"
+    monday = {
+        "start": "2027-02-22T13:00:00+08:00",
+        "end": "2027-02-22T19:00:00+08:00",
+    }
+    gap = {
+        "start": "2027-02-22T16:00:00+08:00",
+        "end": "2027-02-22T16:05:00+08:00",
+    }
+    combined = {
+        "starts_at": "2027-02-22T07:10:00+00:00",
+        "ends_at": "2027-02-22T08:55:00+00:00",
+        "title": title,
+    }
+    assert (await api.get(schedule, params=gap)).json()["courses"] == [combined]
+
+    migrations = ROOT / "supabase" / "migrations"
+    await db.execute(
+        (migrations / "20261219000000_course_schedule.sql").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert (await api.get(schedule, params=gap)).json()["courses"] == []
+    await db.execute(
+        (
+            migrations / "20261220000000_merge_adjacent_course_periods.sql"
+        ).read_text(encoding="utf-8")
+    )
+    assert (await api.get(schedule, params=gap)).json()["courses"] == [combined]
+    blocks = (await api.get(schedule, params=monday)).json()["courses"]
+    assert [block["title"] for block in blocks] == [
+        "食品科學導論",
+        title,
+        title,
+    ]
+    assert blocks[1] == combined
+
+    available = (await api.get("/api/rooms/availability", params=gap)).json()
+    assert not next(
+        room["available"]
+        for room in available["items"]
+        if room["id"] == str(ROOM_ID)
+    )
+    tuesday = {
+        "start": "2027-02-23T14:00:00+08:00",
+        "end": "2027-02-23T14:10:00+08:00",
+    }
+    assert (await api.get(schedule, params=tuesday)).json()["courses"] == [
+        {
+            "starts_at": "2027-02-23T05:10:00+00:00",
+            "ends_at": "2027-02-23T08:00:00+00:00",
+            "title": title,
+        }
+    ]
