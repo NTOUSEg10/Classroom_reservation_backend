@@ -568,6 +568,70 @@ async def test_parallel_batches_can_approve_requests_across_the_same_rooms(
         assert response.json() == {"approved_ids": batch, "skipped": []}
 
 
+async def test_single_review_and_batch_review_lock_reservations_in_one_order(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    chosen = await book(api, auth, borrower, clock)
+    competing = await book(api, auth, other_borrower, clock)
+    await db.execute(
+        """CREATE FUNCTION pause_review_update() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$"""
+    )
+    await db.execute(
+        f"""CREATE TRIGGER pause_chosen_review BEFORE UPDATE ON reservations
+            FOR EACH ROW WHEN (NEW.id='{chosen}'::uuid AND NEW.status='approved')
+            EXECUTE FUNCTION pause_review_update()"""
+    )
+    headers = auth.headers(admin)
+    single = asyncio.create_task(
+        api.patch(
+            f"/api/reservations/{chosen}/status",
+            headers=headers,
+            json={
+                "status": "approved",
+                "reject_ids": [competing],
+                "reject_reason": "該時段已核准其他借用",
+            },
+        )
+    )
+    for _ in range(100):
+        if await db.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+               WHERE query LIKE 'UPDATE reservations SET status=%'
+                 AND wait_event='PgSleep')"""
+        ):
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail("Single review did not reach the controlled update")
+    batch_task = asyncio.create_task(
+        api.post(
+            "/api/admin/reservations/batch-approve",
+            headers=headers,
+            json={"reservation_ids": [competing]},
+        )
+    )
+    for _ in range(80):
+        if await db.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+               WHERE query LIKE 'SELECT * FROM reservations%'
+                 AND wait_event_type='Lock')"""
+        ):
+            break
+        await asyncio.sleep(0.005)
+    else:
+        pytest.fail("Batch review did not wait for the single review's lock")
+    batch = await batch_task
+    approved = await single
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["rejected_ids"] == [competing]
+    assert batch.status_code == 200, batch.text
+    assert batch.json() == {
+        "approved_ids": [],
+        "skipped": [{"id": competing, "reason": "申請已處理或找不到"}],
+    }
+
+
 async def test_batch_approve_reports_unavailable_items_and_applies_valid_ones(
     api, db, auth, borrower, other_borrower, admin, clock
 ):

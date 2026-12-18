@@ -74,6 +74,23 @@ async def test_admin_syncs_an_empty_term_before_matching_classrooms(
         json=booking_payload(start="2027-02-22T09:10:00+08:00", end=day["end"]),
     )
     assert adjacent.status_code == 201, adjacent.text
+    review = f"/api/reservations/{adjacent.json()['id']}/status"
+    approved = await api.patch(
+        review, headers=auth.headers(admin), json={"status": "approved"}
+    )
+    assert approved.status_code == 200, approved.text
+    batch = await api.post(
+        "/api/admin/reservations/batch-approve",
+        headers=auth.headers(admin),
+        json={"reservation_ids": [holiday.json()["id"]]},
+    )
+    assert batch.status_code == 200, batch.text
+    assert batch.json()["approved_ids"] == [holiday.json()["id"]]
+    clock.now = datetime.fromisoformat("2027-02-22T09:00:00+08:00")
+    checked_out = await api.patch(
+        review, headers=auth.headers(admin), json={"status": "checked_out"}
+    )
+    assert checked_out.status_code == 200, checked_out.text
 
 
 async def test_resync_updates_the_term_and_preserves_the_previous_success_on_failure(

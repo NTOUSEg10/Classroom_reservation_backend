@@ -853,11 +853,22 @@ def create_app(
         actor = user["profile"]
         if actor["role"] != "admin" and data.status != "cancelled":
             raise HTTPException(403, "此操作僅限管理員")
+        if data.reject_ids:
+            if data.status != "approved":
+                raise HTTPException(422, "只有核准時可一併拒絕其他申請")
+            validate_transition("pending", "rejected", data.reject_reason)
         now = clock()
         async with transaction(app.state.pool) as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM reservations WHERE id=$1 FOR UPDATE",
-                reservation_id,
+            # Lock every reservation this review may change before locking
+            # profiles or rooms, in the same order as batch review.
+            review_ids = {reservation_id} | set(data.reject_ids or [])
+            locked_rows = await conn.fetch(
+                "SELECT * FROM reservations WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                sorted(review_ids),
+            )
+            row = next(
+                (item for item in locked_rows if item["id"] == reservation_id),
+                None,
             )
             if not row:
                 raise HTTPException(404, "找不到借用申請")
@@ -866,10 +877,6 @@ def create_app(
             validate_transition(row["status"], data.status, data.reason)
             if actor["role"] != "admin" and row["starts_at"] <= clock():
                 raise HTTPException(409, "借用已開始，無法自行取消")
-            if data.reject_ids:
-                if data.status != "approved":
-                    raise HTTPException(422, "只有核准時可一併拒絕其他申請")
-                validate_transition("pending", "rejected", data.reject_reason)
             profile, room = await lock_review_parties(conn, row)
             if data.status == "approved":
                 await validate_approval(conn, row, profile, room, now)
@@ -884,6 +891,7 @@ def create_app(
                 conn,
                 row,
                 room["name"],
+                room["code"],
                 profile["email"],
                 data.status,
                 data.reason,
@@ -913,6 +921,7 @@ def create_app(
                         conn,
                         other,
                         room["name"],
+                        room["code"],
                         owner["email"],
                         "rejected",
                         data.reject_reason,
@@ -1014,6 +1023,7 @@ def create_app(
                             conn,
                             row,
                             room["name"],
+                            room["code"],
                             profile["email"],
                             "approved",
                             None,
@@ -1036,7 +1046,8 @@ def create_app(
         now = clock()
         async with transaction(app.state.pool) as conn:
             rows = await conn.fetch(
-                """SELECT r.*, rooms.name AS room_name, profiles.email AS owner_email
+                """SELECT r.*, rooms.name AS room_name, rooms.code AS room_code,
+                          profiles.email AS owner_email
                    FROM reservations r
                    JOIN rooms ON rooms.id=r.room_id
                    JOIN profiles ON profiles.id=r.user_id
@@ -1049,6 +1060,7 @@ def create_app(
                     conn,
                     row,
                     row["room_name"],
+                    row["room_code"],
                     row["owner_email"],
                     "rejected",
                     data.reason,
@@ -1064,12 +1076,12 @@ def create_app(
         }
 
     async def apply_status(
-        conn, row, room_name, owner_email, status, reason, actor, now
+        conn, row, room_name, room_code, owner_email, status, reason, actor, now
     ):
         """Write one reservation's new status, audit it and tell its owner."""
         if status in {"approved", "checked_out"}:
             await ensure_course_free(
-                conn, room["code"], row["starts_at"], row["ends_at"]
+                conn, room_code, row["starts_at"], row["ends_at"]
             )
         await conn.execute(
             """UPDATE reservations SET status=$2,updated_at=$3,
