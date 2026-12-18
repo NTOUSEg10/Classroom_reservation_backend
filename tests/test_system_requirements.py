@@ -487,10 +487,6 @@ async def test_borrower_cannot_cancel_someone_elses_booking(
 # FR-012 修改個人資料
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="FR-012 尚未實作：後端沒有修改個人資料的 API（缺失報告 005）",
-)
 async def test_fr_tc025_borrower_updates_name_and_phone(api, auth, borrower):
     response = await api.patch(
         "/api/me",
