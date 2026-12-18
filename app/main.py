@@ -46,6 +46,7 @@ from .models import (
     Register,
     ReservationCreate,
     Role,
+    RoomAvailabilityChange,
     Status,
     StatusChange,
     UserChange,
@@ -1216,6 +1217,56 @@ def create_app(
                 user["profile"]["id"],
             )
         return Response(status_code=204)
+
+    @app.get("/api/admin/rooms")
+    async def admin_rooms(request: Request, user=Depends(current_admin)):
+        async with app.state.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT rooms.*,COALESCE(rooms.map_path<>'',false) AS has_map,
+                    COALESCE(bookings.total,0) AS outstanding_reservations
+                FROM rooms
+                LEFT JOIN (
+                    SELECT room_id,count(*) AS total FROM reservations
+                    WHERE (status='approved' AND ends_at>$1)
+                       OR (status='checked_out' AND key_returned_at IS NULL)
+                    GROUP BY room_id
+                ) AS bookings ON bookings.room_id=rooms.id
+                ORDER BY rooms.building,rooms.code""",
+                clock(),
+            )
+        return {
+            "items": await asyncio.gather(
+                *(attach_map(row, request) for row in rows)
+            )
+        }
+
+    @app.patch("/api/admin/rooms/{room_id}/availability")
+    async def set_room_availability(
+        room_id: UUID,
+        data: RoomAvailabilityChange,
+        user=Depends(current_admin),
+    ):
+        async with transaction(app.state.pool) as conn:
+            current = await conn.fetchval(
+                "SELECT active FROM rooms WHERE id=$1 FOR UPDATE", room_id
+            )
+            if current is None:
+                raise HTTPException(404, "找不到教室")
+            if current != data.active:
+                await conn.execute(
+                    "UPDATE rooms SET active=$2 WHERE id=$1",
+                    room_id,
+                    data.active,
+                )
+                await audit(
+                    conn,
+                    user["profile"]["id"],
+                    f"room_availability_changed:{room_id}",
+                    clock(),
+                    old_status="active" if current else "inactive",
+                    new_status="active" if data.active else "inactive",
+                )
+        return {"id": room_id, "active": data.active}
 
     @app.post("/api/admin/rooms/{room_id}/map")
     async def upload_map(
