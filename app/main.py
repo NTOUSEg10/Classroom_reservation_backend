@@ -52,6 +52,7 @@ from .database import (
     transaction,
 )
 from .models import (
+    BatchReject,
     PushDelete,
     PushSubscription,
     Register,
@@ -846,7 +847,14 @@ def create_app(
                     409, "鑰匙交付須於借用開始前 15 分鐘至結束前"
                 )
             await apply_status(
-                conn, row, room, profile, data.status, data.reason, actor, now
+                conn,
+                row,
+                room["name"],
+                profile["email"],
+                data.status,
+                data.reason,
+                actor,
+                now,
             )
             rejected = []
             if data.reject_ids:
@@ -870,8 +878,8 @@ def create_app(
                     await apply_status(
                         conn,
                         other,
-                        room,
-                        owner,
+                        room["name"],
+                        owner["email"],
                         "rejected",
                         data.reject_reason,
                         actor,
@@ -883,8 +891,41 @@ def create_app(
                 "rejected_ids": rejected,
             }
 
+    @app.post("/api/admin/reservations/batch-reject")
+    async def batch_reject(data: BatchReject, user=Depends(current_admin)):
+        rejected_ids = []
+        now = clock()
+        async with transaction(app.state.pool) as conn:
+            rows = await conn.fetch(
+                """SELECT r.*, rooms.name AS room_name, profiles.email AS owner_email
+                   FROM reservations r
+                   JOIN rooms ON rooms.id=r.room_id
+                   JOIN profiles ON profiles.id=r.user_id
+                   WHERE r.id=ANY($1::uuid[]) AND r.status='pending'
+                   ORDER BY r.id FOR UPDATE OF r""",
+                sorted(data.reservation_ids),
+            )
+            for row in rows:
+                await apply_status(
+                    conn,
+                    row,
+                    row["room_name"],
+                    row["owner_email"],
+                    "rejected",
+                    data.reason,
+                    user["profile"],
+                    now,
+                )
+                rejected_ids.append(row["id"])
+        return {
+            "rejected_ids": rejected_ids,
+            "skipped_ids": sorted(
+                data.reservation_ids.difference(rejected_ids)
+            ),
+        }
+
     async def apply_status(
-        conn, row, room, profile, status, reason, actor, now
+        conn, row, room_name, owner_email, status, reason, actor, now
     ):
         """Write one reservation's new status, audit it and tell its owner."""
         if status in {"approved", "checked_out"}:
@@ -926,7 +967,7 @@ def create_app(
             conn,
             row["user_id"],
             "借用狀態更新",
-            f"{room['name']}：{labels[status]}"
+            f"{room_name}：{labels[status]}"
             + (f"。原因：{reason}" if reason else ""),
             now,
             row["id"],
@@ -937,8 +978,8 @@ def create_app(
                 settings,
                 now,
                 reservation_id=row["id"],
-                recipient=profile["email"],
-                room_name=room["name"],
+                recipient=owner_email,
+                room_name=room_name,
                 starts_at=row["starts_at"],
                 ends_at=row["ends_at"],
                 status=status,

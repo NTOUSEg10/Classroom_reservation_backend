@@ -3,7 +3,7 @@ served; every pending request lists the bookings it overlaps; approving can
 reject those in the same step. Also reading one booking and the grace time."""
 
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -238,6 +238,73 @@ async def test_approving_can_reject_the_overlapping_requests(
     assert rows[not_overlapping]["status"] == "pending"
     # Both owners are told.
     assert await db.fetchval("SELECT count(*) FROM notifications") == before + 2
+
+
+async def test_batch_reject_uses_one_reason_and_skips_processed_requests(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    first = await book(api, auth, borrower, clock)
+    second = await book(
+        api,
+        auth,
+        other_borrower,
+        clock,
+        start="2026-10-13T14:00:00+08:00",
+        end="2026-10-13T16:00:00+08:00",
+    )
+    approved = await book(
+        api,
+        auth,
+        borrower,
+        clock,
+        start="2026-10-14T10:00:00+08:00",
+        end="2026-10-14T12:00:00+08:00",
+    )
+    headers = auth.headers(admin)
+    assert (
+        await api.patch(
+            f"/api/reservations/{approved}/status",
+            headers=headers,
+            json={"status": "approved"},
+        )
+    ).status_code == 200
+    missing = str(uuid4())
+    path = "/api/admin/reservations/batch-reject"
+    reason = "該時段教室需進行設備維護"
+    payload = {
+        "reservation_ids": [first, second, approved, missing],
+        "reason": f" {reason} ",
+    }
+    assert (
+        await api.post(path, headers=auth.headers(borrower), json=payload)
+    ).status_code == 403
+    for changes in ({"reason": "   "}, {"reservation_ids": [first, first]}):
+        assert (
+            await api.post(path, headers=headers, json={**payload, **changes})
+        ).status_code == 422
+
+    notification_count = await db.fetchval("SELECT count(*) FROM notifications")
+    response = await api.post(path, headers=headers, json=payload)
+    assert response.status_code == 200, response.text
+    assert set(response.json()["rejected_ids"]) == {first, second}
+    assert set(response.json()["skipped_ids"]) == {approved, missing}
+    rows = {
+        str(row["id"]): row
+        for row in await db.fetch(
+            "SELECT id,status,decision_reason,reviewed_by FROM reservations"
+        )
+    }
+    for identifier in (first, second):
+        assert rows[identifier]["status"] == "rejected"
+        assert rows[identifier]["decision_reason"] == reason
+        assert rows[identifier]["reviewed_by"] == UUID(admin["id"])
+    assert rows[approved]["status"] == "approved"
+    retry = await api.post(path, headers=headers, json=payload)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["rejected_ids"] == []
+    assert await db.fetchval("SELECT count(*) FROM notifications") == (
+        notification_count + 2
+    )
 
 
 async def test_one_booking_reads_for_its_owner_and_admins(
