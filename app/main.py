@@ -877,7 +877,20 @@ def create_app(
             validate_transition(row["status"], data.status, data.reason)
             if actor["role"] != "admin" and row["starts_at"] <= clock():
                 raise HTTPException(409, "借用已開始，無法自行取消")
-            profile, room = await lock_review_parties(conn, row)
+            # Decide which locked requests can actually be rejected before
+            # acquiring any profile or room locks.
+            others = [
+                item
+                for item in locked_rows
+                if item["id"] != row["id"]
+                and item["id"] in data.reject_ids
+                and item["status"] == "pending"
+                and item["room_id"] == row["room_id"]
+                and item["starts_at"] < row["ends_at"]
+                and item["ends_at"] > row["starts_at"]
+            ]
+            profiles, room = await lock_review_parties(conn, row, others)
+            profile = profiles[row["user_id"]]
             if data.status == "approved":
                 await validate_approval(conn, row, profile, room, now)
             if data.status == "checked_out" and (
@@ -899,36 +912,19 @@ def create_app(
                 now,
             )
             rejected = []
-            if data.reject_ids:
-                # Only pending requests of the same room that overlap the one
-                # just approved; anything else (already handled, other room
-                # or time) is left alone.
-                others = await conn.fetch(
-                    """SELECT * FROM reservations WHERE id=ANY($1::uuid[])
-                  AND id<>$2 AND status='pending' AND room_id=$3
-                  AND starts_at<$5 AND ends_at>$4 ORDER BY id FOR UPDATE""",
-                    data.reject_ids,
-                    row["id"],
-                    row["room_id"],
-                    row["starts_at"],
-                    row["ends_at"],
+            for other in others:
+                await apply_status(
+                    conn,
+                    other,
+                    room["name"],
+                    room["code"],
+                    profiles[other["user_id"]]["email"],
+                    "rejected",
+                    data.reject_reason,
+                    actor,
+                    now,
                 )
-                for other in others:
-                    owner = await conn.fetchrow(
-                        "SELECT * FROM profiles WHERE id=$1", other["user_id"]
-                    )
-                    await apply_status(
-                        conn,
-                        other,
-                        room["name"],
-                        room["code"],
-                        owner["email"],
-                        "rejected",
-                        data.reject_reason,
-                        actor,
-                        now,
-                    )
-                    rejected.append(other["id"])
+                rejected.append(other["id"])
             return {
                 **await reservation_detail(conn, reservation_id),
                 "rejected_ids": rejected,
@@ -942,14 +938,18 @@ def create_app(
             )
         return {"items": [row["building"] for row in rows]}
 
-    async def lock_review_parties(conn, row):
-        profile = await conn.fetchrow(
-            "SELECT * FROM profiles WHERE id=$1 FOR UPDATE", row["user_id"]
-        )
+    async def lock_review_parties(conn, row, others):
+        profiles = {
+            profile["id"]: profile
+            for profile in await conn.fetch(
+                "SELECT * FROM profiles WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                sorted({item["user_id"] for item in [row, *others]}),
+            )
+        }
         room = await conn.fetchrow(
             "SELECT * FROM rooms WHERE id=$1 FOR UPDATE", row["room_id"]
         )
-        return profile, room
+        return profiles, room
 
     async def validate_approval(conn, row, profile, room, now):
         ensure_eligible(profile, await points_for(conn, profile["id"]))
