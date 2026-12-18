@@ -57,6 +57,9 @@ class ReservationCreate(Input):
 class StatusChange(Input):
     status: Status
     reason: str | None = Field(default=None, max_length=500)
+    # Approving may also reject the pending requests it overlaps.
+    reject_ids: list[UUID] = Field(default_factory=list, max_length=100)
+    reject_reason: str | None = Field(default=None, max_length=500)
 
 
 class UserChange(Input):

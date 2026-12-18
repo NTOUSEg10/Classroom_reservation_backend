@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from time import perf_counter
 from typing import Callable
 from uuid import UUID, uuid4
@@ -71,7 +71,9 @@ from .notification_email import (
     queue_reservation_decision,
 )
 from .rules import (
+    TAIPEI,
     ensure_eligible,
+    urgent_cutoff,
     validate_booking,
     validate_interval,
     validate_transition,
@@ -79,7 +81,46 @@ from .rules import (
 
 
 UTC = timezone.utc
+
+
+async def attach_review_info(conn, items, cutoff):
+    """For admins: each pending request gets `urgent` and `conflicts`, the
+    approved, in-use or pending bookings of the same room whose times
+    overlap it, oldest request first. One query for the whole page."""
+    pending = [item for item in items if item["status"] == "pending"]
+    for item in pending:
+        item["urgent"] = item["starts_at"] < cutoff
+        item["conflicts"] = []
+    if not pending:
+        return
+    rows = await conn.fetch(
+        """SELECT r.id AS for_id,o.id,o.status,p.name AS user_name,
+             o.starts_at,o.ends_at,o.created_at,o.purpose,o.attendees
+           FROM reservations r
+           JOIN reservations o ON o.room_id=r.room_id AND o.id<>r.id
+             AND o.status IN ('pending','approved','checked_out')
+             AND o.starts_at<r.ends_at AND o.ends_at>r.starts_at
+           JOIN profiles p ON p.id=o.user_id
+           WHERE r.id=ANY($1::uuid[])
+           ORDER BY o.created_at,o.id""",
+        [item["id"] for item in pending],
+    )
+    by_id = {item["id"]: item for item in pending}
+    for row in rows:
+        conflict = dict(row)
+        by_id[conflict.pop("for_id")]["conflicts"].append(conflict)
+
+
 NOTIFICATION_COLUMNS = "id,user_id,reservation_id,title,body,read_at,created_at"
+# A notice as the reader gets it. own_reservation: its booking is the
+# reader's own (null without one); admins also get notices about others'
+# bookings (the overdue-key reminder), which the app opens in 借用管理.
+NOTIFICATION_VIEW = (
+    "SELECT n.id,n.user_id,n.reservation_id,n.title,n.body,n.read_at,"
+    "n.created_at,CASE WHEN n.reservation_id IS NULL THEN NULL"
+    " ELSE r.user_id IS NOT DISTINCT FROM n.user_id END AS own_reservation"
+    " FROM {source} n LEFT JOIN reservations r ON r.id=n.reservation_id"
+)
 
 
 def create_app(
@@ -131,11 +172,17 @@ def create_app(
         )
         tasks = []
         if settings.enable_notification_worker and app.state.pool:
+            from notification_worker.expired import run_expiry
             from notification_worker.overdue import run_overdue_reminders
 
             tasks.append(
                 asyncio.create_task(
                     run_overdue_reminders(app.state.pool, clock=clock)
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    run_expiry(app.state.pool, settings, clock=clock)
                 )
             )
         if (
@@ -303,6 +350,7 @@ def create_app(
             "supabase_publishable_key": settings.supabase_publishable_key,
             "vapid_public_key": settings.vapid_public_key,
             "demo_data": settings.demo_data,
+            "return_grace_minutes": RETURN_GRACE_PERIOD // timedelta(minutes=1),
         }
 
     @app.get("/api/auth/identity")
@@ -636,43 +684,105 @@ def create_app(
         offset: int = Query(0, ge=0),
         status: Status | None = None,
         overdue: bool = False,
+        keys: bool = False,
+        day: date | None = None,
+        mine: bool = False,
         user=Depends(current_user),
     ):
+        """status: one status. overdue: key handed over and not back 30
+        minutes after the booking ended (逾時未還), the same check and grace
+        as the admins' reminder. keys: what the key desk handles, approved and
+        not yet ended or the key out, by start time; day (Taipei) keeps the
+        approved ones starting that day and every key still out. mine: only
+        the caller's own (我的借用), admins included."""
+        # Borrowers only ever see their own bookings, whatever they ask for.
+        # Admins see everyone's (借用管理) unless mine (我的借用).
         owner = (
             None
-            if user["profile"]["role"] == "admin"
+            if user["profile"]["role"] == "admin" and not mine
             else user["profile"]["id"]
         )
-        # overdue: key handed over and not back 30 minutes after the booking
-        # ended (逾時未還): the same check and grace as the admins' reminder.
-        overdue_at = clock() - RETURN_GRACE_PERIOD if overdue else None
-        where = (
-            " WHERE ($1::uuid IS NULL OR r.user_id=$1) AND ($2::text IS NULL OR r.status=$2)"
-            " AND ($5::timestamptz IS NULL OR (r.status='checked_out'"
-            " AND r.key_returned_at IS NULL AND r.ends_at<=$5))"
-        )
+        now = clock()
+        cutoff = urgent_cutoff(now)
+        args: list = []
+
+        def arg(value):
+            args.append(value)
+            return f"${len(args)}"
+
+        where = ["TRUE"]
+        if owner is not None:
+            where.append(f"r.user_id={arg(owner)}")
+        if status is not None:
+            where.append(f"r.status={arg(status)}")
+        if overdue:
+            where.append(
+                "r.status='checked_out' AND r.key_returned_at IS NULL"
+                f" AND r.ends_at<={arg(now - RETURN_GRACE_PERIOD)}"
+            )
+        if keys:
+            approved = f"r.status='approved' AND r.ends_at>{arg(now)}"
+            if day is not None:
+                start = datetime.combine(day, time(), TAIPEI)
+                approved += (
+                    f" AND r.starts_at>={arg(start)}"
+                    f" AND r.starts_at<{arg(start + timedelta(days=1))}"
+                )
+            # A key with a return time is back, whatever the status says
+            # (the same check as overdue).
+            where.append(
+                "((r.status='checked_out' AND r.key_returned_at IS NULL)"
+                f" OR ({approved}))"
+            )
+        condition = " WHERE " + " AND ".join(f"({part})" for part in where)
+        # The review queue: urgent first (starts before the end of the next
+        # working day), then first come, first served. The key desk: by start
+        # time. Other lists: newest first.
+        if status == "pending":
+            order = (
+                f" ORDER BY r.starts_at<{arg(cutoff)} DESC,r.created_at,r.id"
+            )
+        elif keys:
+            order = " ORDER BY r.starts_at,r.id"
+        else:
+            order = " ORDER BY r.created_at DESC,r.id"
         async with app.state.pool.acquire() as conn:
             async with conn.transaction(
                 isolation="repeatable_read", readonly=True
             ):
+                count_args = len(args) - (status == "pending")
                 total = await conn.fetchval(
-                    "SELECT count(*) FROM reservations r"
-                    + where.replace("$5", "$3"),
-                    owner,
-                    status,
-                    overdue_at,
+                    "SELECT count(*) FROM reservations r" + condition,
+                    *args[:count_args],
                 )
                 rows = await conn.fetch(
                     RESERVATION_SELECT
-                    + where
-                    + " ORDER BY r.created_at DESC,r.id LIMIT $3 OFFSET $4",
-                    owner,
-                    status,
-                    limit,
-                    offset,
-                    overdue_at,
+                    + condition
+                    + order
+                    + f" LIMIT {arg(limit)} OFFSET {arg(offset)}",
+                    *args,
                 )
-        return {"items": [dict(r) for r in rows], "total": total}
+                items = [dict(r) for r in rows]
+                if owner is None:
+                    await attach_review_info(conn, items, cutoff)
+        return {"items": items, "total": total}
+
+    @app.get("/api/reservations/{reservation_id}")
+    async def reservation(reservation_id: UUID, user=Depends(current_user)):
+        async with app.state.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                RESERVATION_SELECT + " WHERE r.id=$1", reservation_id
+            )
+            # Someone else's booking reads as missing, not forbidden.
+            if not row or (
+                user["profile"]["role"] != "admin"
+                and row["user_id"] != user["profile"]["id"]
+            ):
+                raise HTTPException(404, "找不到借用申請")
+            item = dict(row)
+            if user["profile"]["role"] == "admin":
+                await attach_review_info(conn, [item], urgent_cutoff(clock()))
+            return item
 
     @app.patch("/api/reservations/{reservation_id}/status")
     async def change_status(
@@ -694,6 +804,12 @@ def create_app(
             if actor["role"] != "admin" and row["user_id"] != actor["id"]:
                 raise HTTPException(403, "只能取消自己的申請")
             validate_transition(row["status"], data.status, data.reason)
+            if actor["role"] != "admin" and row["starts_at"] <= clock():
+                raise HTTPException(409, "借用已開始，無法自行取消")
+            if data.reject_ids:
+                if data.status != "approved":
+                    raise HTTPException(422, "只有核准時可一併拒絕其他申請")
+                validate_transition("pending", "rejected", data.reject_reason)
             profile = await conn.fetchrow(
                 "SELECT * FROM profiles WHERE id=$1 FOR UPDATE", row["user_id"]
             )
@@ -706,6 +822,13 @@ def create_app(
                     raise HTTPException(409, "教室暫停借用")
                 if row["ends_at"] <= now:
                     raise HTTPException(409, "借用時段已結束，無法核准")
+                # The same point the worker cancels it at (notification_worker
+                # .expired): a scheduled request may not be approved once it
+                # has started.
+                if row["mode"] == "scheduled" and row["starts_at"] <= now:
+                    raise HTTPException(
+                        409, "申請已逾期（借用已開始），無法核准"
+                    )
                 if await conn.fetchval(
                     """SELECT EXISTS(SELECT 1 FROM reservations WHERE room_id=$1 AND id<>$2
                   AND status IN ('approved','checked_out') AND starts_at<$4 AND ends_at>$3)""",
@@ -722,63 +845,104 @@ def create_app(
                 raise HTTPException(
                     409, "鑰匙交付須於借用開始前 15 分鐘至結束前"
                 )
-            if data.status in {"approved", "checked_out"}:
-                await ensure_course_free(
-                    conn, room["code"], row["starts_at"], row["ends_at"]
+            await apply_status(
+                conn, row, room, profile, data.status, data.reason, actor, now
+            )
+            rejected = []
+            if data.reject_ids:
+                # Only pending requests of the same room that overlap the one
+                # just approved; anything else (already handled, other room
+                # or time) is left alone.
+                others = await conn.fetch(
+                    """SELECT * FROM reservations WHERE id=ANY($1::uuid[])
+                  AND id<>$2 AND status='pending' AND room_id=$3
+                  AND starts_at<$5 AND ends_at>$4 ORDER BY id FOR UPDATE""",
+                    data.reject_ids,
+                    row["id"],
+                    row["room_id"],
+                    row["starts_at"],
+                    row["ends_at"],
                 )
-            await conn.execute(
-                """UPDATE reservations SET status=$2,updated_at=$3,
-              decision_reason=CASE WHEN $2 IN ('approved','rejected','cancelled') THEN $4 ELSE decision_reason END,
-              reviewed_by=CASE WHEN $2 IN ('approved','rejected') THEN $5 ELSE reviewed_by END,
-              key_handed_at=CASE WHEN $2='checked_out' THEN $3 ELSE key_handed_at END,
-              key_handed_by=CASE WHEN $2='checked_out' THEN $5 ELSE key_handed_by END,
-              key_returned_at=CASE WHEN $2='completed' THEN $3 ELSE key_returned_at END,
-              key_returned_by=CASE WHEN $2='completed' THEN $5 ELSE key_returned_by END WHERE id=$1""",
-                reservation_id,
-                data.status,
-                now,
-                data.reason,
-                actor["id"],
-            )
-            await audit(
-                conn,
-                actor["id"],
-                "reservation_status_changed",
-                now,
-                reservation_id=reservation_id,
-                target_user_id=row["user_id"],
-                old_status=row["status"],
-                new_status=data.status,
-            )
-            labels = {
-                "approved": "已核准",
-                "rejected": "已拒絕",
-                "cancelled": "已取消",
-                "checked_out": "已交付鑰匙",
-                "completed": "已歸還鑰匙",
+                for other in others:
+                    owner = await conn.fetchrow(
+                        "SELECT * FROM profiles WHERE id=$1", other["user_id"]
+                    )
+                    await apply_status(
+                        conn,
+                        other,
+                        room,
+                        owner,
+                        "rejected",
+                        data.reject_reason,
+                        actor,
+                        now,
+                    )
+                    rejected.append(other["id"])
+            return {
+                **await reservation_detail(conn, reservation_id),
+                "rejected_ids": rejected,
             }
-            await notify(
-                conn,
-                row["user_id"],
-                "借用狀態更新",
-                f"{room['name']}：{labels[data.status]}"
-                + (f"。原因：{data.reason}" if data.reason else ""),
-                now,
-                reservation_id,
+
+    async def apply_status(
+        conn, row, room, profile, status, reason, actor, now
+    ):
+        """Write one reservation's new status, audit it and tell its owner."""
+        if status in {"approved", "checked_out"}:
+            await ensure_course_free(
+                conn, room["code"], row["starts_at"], row["ends_at"]
             )
-            if data.status in {"approved", "rejected"}:
-                await queue_reservation_decision(
-                    conn,
-                    settings,
-                    now,
-                    reservation_id=reservation_id,
-                    recipient=profile["email"],
-                    room_name=room["name"],
-                    starts_at=row["starts_at"],
-                    ends_at=row["ends_at"],
-                    status=data.status,
-                )
-            return await reservation_detail(conn, reservation_id)
+        await conn.execute(
+            """UPDATE reservations SET status=$2,updated_at=$3,
+          decision_reason=CASE WHEN $2 IN ('approved','rejected','cancelled') THEN $4 ELSE decision_reason END,
+          reviewed_by=CASE WHEN $2 IN ('approved','rejected') THEN $5 ELSE reviewed_by END,
+          key_handed_at=CASE WHEN $2='checked_out' THEN $3 ELSE key_handed_at END,
+          key_handed_by=CASE WHEN $2='checked_out' THEN $5 ELSE key_handed_by END,
+          key_returned_at=CASE WHEN $2='completed' THEN $3 ELSE key_returned_at END,
+          key_returned_by=CASE WHEN $2='completed' THEN $5 ELSE key_returned_by END WHERE id=$1""",
+            row["id"],
+            status,
+            now,
+            reason,
+            actor["id"],
+        )
+        await audit(
+            conn,
+            actor["id"],
+            "reservation_status_changed",
+            now,
+            reservation_id=row["id"],
+            target_user_id=row["user_id"],
+            old_status=row["status"],
+            new_status=status,
+        )
+        labels = {
+            "approved": "已核准",
+            "rejected": "已拒絕",
+            "cancelled": "已取消",
+            "checked_out": "已交付鑰匙",
+            "completed": "已歸還鑰匙",
+        }
+        await notify(
+            conn,
+            row["user_id"],
+            "借用狀態更新",
+            f"{room['name']}：{labels[status]}"
+            + (f"。原因：{reason}" if reason else ""),
+            now,
+            row["id"],
+        )
+        if status in {"approved", "rejected"}:
+            await queue_reservation_decision(
+                conn,
+                settings,
+                now,
+                reservation_id=row["id"],
+                recipient=profile["email"],
+                room_name=room["name"],
+                starts_at=row["starts_at"],
+                ends_at=row["ends_at"],
+                status=status,
+            )
 
     @app.get("/api/admin/users")
     async def admin_users(
@@ -1019,7 +1183,9 @@ def create_app(
                 user["profile"]["id"],
             )
             rows = await conn.fetch(
-                f"SELECT {NOTIFICATION_COLUMNS} FROM notifications WHERE user_id=$1 ORDER BY created_at DESC,id LIMIT $2 OFFSET $3",
+                NOTIFICATION_VIEW.format(source="notifications")
+                + " WHERE n.user_id=$1 ORDER BY n.created_at DESC,n.id"
+                " LIMIT $2 OFFSET $3",
                 user["profile"]["id"],
                 limit,
                 offset,
@@ -1032,7 +1198,10 @@ def create_app(
     ):
         async with app.state.pool.acquire() as conn:
             row = await conn.fetchrow(
-                f"UPDATE notifications SET read_at=COALESCE(read_at,$3) WHERE id=$1 AND user_id=$2 RETURNING {NOTIFICATION_COLUMNS}",
+                "WITH updated AS (UPDATE notifications"
+                " SET read_at=COALESCE(read_at,$3) WHERE id=$1 AND user_id=$2"
+                f" RETURNING {NOTIFICATION_COLUMNS}) "
+                + NOTIFICATION_VIEW.format(source="updated"),
                 notification_id,
                 user["profile"]["id"],
                 clock(),
