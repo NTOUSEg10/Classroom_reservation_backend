@@ -30,6 +30,17 @@ from .auth import (
     supabase_request,
 )
 from .config import Settings, database_ssl_context
+from .course_schedule import (
+    SYNC_LOCK,
+    CourseScheduleSync,
+    ensure_course_free,
+    publish_courses,
+)
+from .course_source import (
+    CourseSourceError,
+    CourseTermUnavailable,
+    fetch_courses,
+)
 from .database import (
     RESERVATION_SELECT,
     audit,
@@ -477,7 +488,8 @@ def create_app(
         async with app.state.pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT rooms.*,NOT EXISTS(SELECT 1 FROM reservations r WHERE r.room_id=rooms.id
-                AND r.status IN ('approved','checked_out') AND r.starts_at<$2 AND r.ends_at>$1) AS available
+                AND r.status IN ('approved','checked_out') AND r.starts_at<$2 AND r.ends_at>$1)
+                AND NOT EXISTS(SELECT 1 FROM room_course_blocks(rooms.code,$1,$2)) AS available
               FROM rooms WHERE active AND ($3::text IS NULL OR building=$3) AND capacity>=$4
               AND ($5::text[] IS NULL OR equipment @> $5) ORDER BY building,code""",
                 start,
@@ -501,10 +513,11 @@ def create_app(
         # what holds the room (approved, checked_out).
         validate_interval(start, end)
         async with app.state.pool.acquire() as conn:
-            if not await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM rooms WHERE id=$1 AND active)",
+            code = await conn.fetchval(
+                "SELECT code FROM rooms WHERE id=$1 AND active",
                 room_id,
-            ):
+            )
+            if code is None:
                 raise HTTPException(404, "找不到教室")
             rows = await conn.fetch(
                 """SELECT id,starts_at,ends_at,status FROM reservations
@@ -516,7 +529,16 @@ def create_app(
                 end,
                 pending,
             )
-        return {"items": [dict(r) for r in rows]}
+            courses = await conn.fetch(
+                "SELECT * FROM room_course_blocks($1,$2,$3) ORDER BY starts_at",
+                code,
+                start,
+                end,
+            )
+        return {
+            "items": [dict(r) for r in rows],
+            "courses": [dict(c) for c in courses],
+        }
 
     @app.post("/api/reservations", status_code=201)
     async def create_reservation(
@@ -558,6 +580,9 @@ def create_app(
                 raise HTTPException(404, "教室不存在或暫停借用")
             if data.attendees > room["capacity"]:
                 raise HTTPException(422, "借用人數超過教室容量")
+            await ensure_course_free(
+                conn, room["code"], data.starts_at, data.ends_at
+            )
             if await conn.fetchval(
                 """SELECT EXISTS(
                     SELECT 1 FROM reservations
@@ -696,6 +721,10 @@ def create_app(
             ):
                 raise HTTPException(
                     409, "鑰匙交付須於借用開始前 15 分鐘至結束前"
+                )
+            if data.status in {"approved", "checked_out"}:
+                await ensure_course_free(
+                    conn, room["code"], row["starts_at"], row["ends_at"]
                 )
             await conn.execute(
                 """UPDATE reservations SET status=$2,updated_at=$3,
@@ -1070,6 +1099,33 @@ def create_app(
                 *(attach_map(row, request) for row in rows)
             )
         }
+
+    @app.post("/api/admin/rooms/course-schedule/sync")
+    async def sync_course_schedule(
+        data: CourseScheduleSync, user=Depends(current_admin)
+    ):
+        async with app.state.pool.acquire() as conn:
+            if not await conn.fetchval(
+                "SELECT pg_try_advisory_lock($1::int8)", SYNC_LOCK
+            ):
+                raise HTTPException(409, "已有課表正在同步，請稍後再試。")
+            try:
+                snapshot = await fetch_courses(data.term)
+                return await publish_courses(
+                    conn, data, snapshot, user["profile"]["id"], clock()
+                )
+            except CourseTermUnavailable as cause:
+                raise HTTPException(
+                    409, "海大尚未提供這個學期可用的教室課表。"
+                ) from cause
+            except CourseSourceError as cause:
+                raise HTTPException(
+                    502, "無法取得完整的海大課表，請稍後再試。"
+                ) from cause
+            finally:
+                await conn.execute(
+                    "SELECT pg_advisory_unlock($1::int8)", SYNC_LOCK
+                )
 
     @app.patch("/api/admin/rooms/{room_id}/availability")
     async def set_room_availability(
