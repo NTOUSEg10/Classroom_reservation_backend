@@ -12,6 +12,8 @@ Status = Literal[
     "pending", "approved", "rejected", "cancelled", "checked_out", "completed"
 ]
 Role = Literal["borrower", "admin"]
+KeyState = Literal["awaiting_pickup", "unreturned", "overdue"]
+ReviewCheck = Literal["clear", "overlap"]
 
 
 class Input(BaseModel):
@@ -60,6 +62,14 @@ class StatusChange(Input):
     # Approving may also reject the pending requests it overlaps.
     reject_ids: list[UUID] = Field(default_factory=list, max_length=100)
     reject_reason: str | None = Field(default=None, max_length=500)
+
+
+class BatchSelection(Input):
+    reservation_ids: set[UUID] = Field(min_length=1)
+
+
+class BatchReject(BatchSelection):
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class UserChange(Input):

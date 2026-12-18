@@ -52,10 +52,14 @@ from .database import (
     transaction,
 )
 from .models import (
+    BatchReject,
+    BatchSelection,
+    KeyState,
     PushDelete,
     PushSubscription,
     Register,
     ReservationCreate,
+    ReviewCheck,
     Role,
     RoomAvailabilityChange,
     Status,
@@ -82,6 +86,11 @@ from .rules import (
 
 UTC = timezone.utc
 
+# Used by the review filter and the conflict details displayed for each row.
+REVIEW_OVERLAP = """o.room_id=r.room_id AND o.id<>r.id
+    AND o.status IN ('pending','approved','checked_out')
+    AND o.starts_at<r.ends_at AND o.ends_at>r.starts_at"""
+
 
 async def attach_review_info(conn, items, cutoff):
     """For admins: each pending request gets `urgent` and `conflicts`, the
@@ -94,12 +103,10 @@ async def attach_review_info(conn, items, cutoff):
     if not pending:
         return
     rows = await conn.fetch(
-        """SELECT r.id AS for_id,o.id,o.status,p.name AS user_name,
+        f"""SELECT r.id AS for_id,o.id,o.status,p.name AS user_name,
              o.starts_at,o.ends_at,o.created_at,o.purpose,o.attendees
            FROM reservations r
-           JOIN reservations o ON o.room_id=r.room_id AND o.id<>r.id
-             AND o.status IN ('pending','approved','checked_out')
-             AND o.starts_at<r.ends_at AND o.ends_at>r.starts_at
+           JOIN reservations o ON {REVIEW_OVERLAP}
            JOIN profiles p ON p.id=o.user_id
            WHERE r.id=ANY($1::uuid[])
            ORDER BY o.created_at,o.id""",
@@ -685,8 +692,13 @@ def create_app(
         status: Status | None = None,
         overdue: bool = False,
         keys: bool = False,
+        key_state: KeyState | None = None,
         day: date | None = None,
         mine: bool = False,
+        building: str | None = Query(None, max_length=120),
+        room_q: str = Query("", max_length=120),
+        review_check: ReviewCheck | None = None,
+        all_pending: bool = False,
         user=Depends(current_user),
     ):
         """status: one status. overdue: key handed over and not back 30
@@ -694,7 +706,8 @@ def create_app(
         as the admins' reminder. keys: what the key desk handles, approved and
         not yet ended or the key out, by start time; day (Taipei) keeps the
         approved ones starting that day and every key still out. mine: only
-        the caller's own (我的借用), admins included."""
+        the caller's own (我的借用), admins included. all_pending returns
+        the entire filtered pending queue for an admin's batch selection."""
         # Borrowers only ever see their own bookings, whatever they ask for.
         # Admins see everyone's (借用管理) unless mine (我的借用).
         owner = (
@@ -702,6 +715,13 @@ def create_app(
             if user["profile"]["role"] == "admin" and not mine
             else user["profile"]["id"]
         )
+        if review_check and owner is not None:
+            raise HTTPException(403, "僅管理員可查詢申請的重疊狀態")
+        if all_pending:
+            if owner is not None:
+                raise HTTPException(403, "僅管理員可全選待審申請")
+            if status != "pending":
+                raise HTTPException(422, "全選僅適用於待審申請")
         now = clock()
         cutoff = urgent_cutoff(now)
         args: list = []
@@ -715,25 +735,55 @@ def create_app(
             where.append(f"r.user_id={arg(owner)}")
         if status is not None:
             where.append(f"r.status={arg(status)}")
+        if review_check:
+            where.append("r.status='pending'")
+            exists = "EXISTS" if review_check == "overlap" else "NOT EXISTS"
+            where.append(
+                f"{exists} (SELECT 1 FROM reservations o WHERE {REVIEW_OVERLAP})"
+            )
+        room_filters = []
+        if building:
+            room_filters.append(f"building={arg(building)}")
+        if term := room_q.strip():
+            query = arg(term)
+            room_filters.append(
+                f"(strpos(lower(name),lower({query}))>0"
+                f" OR strpos(lower(code),lower({query}))>0)"
+            )
+        if room_filters:
+            where.append(
+                "r.room_id IN (SELECT id FROM rooms WHERE "
+                + " AND ".join(room_filters)
+                + ")"
+            )
         if overdue:
             where.append(
                 "r.status='checked_out' AND r.key_returned_at IS NULL"
                 f" AND r.ends_at<={arg(now - RETURN_GRACE_PERIOD)}"
             )
         if keys:
-            approved = f"r.status='approved' AND r.ends_at>{arg(now)}"
-            if day is not None:
-                start = datetime.combine(day, time(), TAIPEI)
-                approved += (
-                    f" AND r.starts_at>={arg(start)}"
-                    f" AND r.starts_at<{arg(start + timedelta(days=1))}"
-                )
             # A key with a return time is back, whatever the status says
             # (the same check as overdue).
-            where.append(
-                "((r.status='checked_out' AND r.key_returned_at IS NULL)"
-                f" OR ({approved}))"
-            )
+            outstanding = "r.status='checked_out' AND r.key_returned_at IS NULL"
+            if key_state in {"unreturned", "overdue"}:
+                cutoff_operator = "<=" if key_state == "overdue" else ">"
+                where.append(
+                    f"{outstanding} AND r.ends_at{cutoff_operator}"
+                    f"{arg(now - RETURN_GRACE_PERIOD)}"
+                )
+            else:
+                approved = f"r.status='approved' AND r.ends_at>{arg(now)}"
+                if day is not None:
+                    start = datetime.combine(day, time(), TAIPEI)
+                    approved += (
+                        f" AND r.starts_at>={arg(start)}"
+                        f" AND r.starts_at<{arg(start + timedelta(days=1))}"
+                    )
+                where.append(
+                    approved
+                    if key_state == "awaiting_pickup"
+                    else f"({outstanding}) OR ({approved})"
+                )
         condition = " WHERE " + " AND ".join(f"({part})" for part in where)
         # The review queue: urgent first (starts before the end of the next
         # working day), then first come, first served. The key desk: by start
@@ -747,6 +797,16 @@ def create_app(
         else:
             order = " ORDER BY r.created_at DESC,r.id"
         async with app.state.pool.acquire() as conn:
+            if all_pending:
+                # A single snapshot for selection; the visible page loads its
+                # own conflict details separately.
+                rows = await conn.fetch(
+                    RESERVATION_SELECT + condition + order, *args
+                )
+                return {
+                    "items": [dict(row) for row in rows],
+                    "total": len(rows),
+                }
             async with conn.transaction(
                 isolation="repeatable_read", readonly=True
             ):
@@ -793,11 +853,22 @@ def create_app(
         actor = user["profile"]
         if actor["role"] != "admin" and data.status != "cancelled":
             raise HTTPException(403, "此操作僅限管理員")
+        if data.reject_ids:
+            if data.status != "approved":
+                raise HTTPException(422, "只有核准時可一併拒絕其他申請")
+            validate_transition("pending", "rejected", data.reject_reason)
         now = clock()
         async with transaction(app.state.pool) as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM reservations WHERE id=$1 FOR UPDATE",
-                reservation_id,
+            # Lock every reservation this review may change before locking
+            # profiles or rooms, in the same order as batch review.
+            review_ids = {reservation_id} | set(data.reject_ids or [])
+            locked_rows = await conn.fetch(
+                "SELECT * FROM reservations WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                sorted(review_ids),
+            )
+            row = next(
+                (item for item in locked_rows if item["id"] == reservation_id),
+                None,
             )
             if not row:
                 raise HTTPException(404, "找不到借用申請")
@@ -806,38 +877,22 @@ def create_app(
             validate_transition(row["status"], data.status, data.reason)
             if actor["role"] != "admin" and row["starts_at"] <= clock():
                 raise HTTPException(409, "借用已開始，無法自行取消")
-            if data.reject_ids:
-                if data.status != "approved":
-                    raise HTTPException(422, "只有核准時可一併拒絕其他申請")
-                validate_transition("pending", "rejected", data.reject_reason)
-            profile = await conn.fetchrow(
-                "SELECT * FROM profiles WHERE id=$1 FOR UPDATE", row["user_id"]
-            )
-            room = await conn.fetchrow(
-                "SELECT * FROM rooms WHERE id=$1 FOR UPDATE", row["room_id"]
-            )
+            # Decide which locked requests can actually be rejected before
+            # acquiring any profile or room locks.
+            others = [
+                item
+                for item in locked_rows
+                if item["id"] != row["id"]
+                and item["id"] in data.reject_ids
+                and item["status"] == "pending"
+                and item["room_id"] == row["room_id"]
+                and item["starts_at"] < row["ends_at"]
+                and item["ends_at"] > row["starts_at"]
+            ]
+            profiles, room = await lock_review_parties(conn, row, others)
+            profile = profiles[row["user_id"]]
             if data.status == "approved":
-                ensure_eligible(profile, await points_for(conn, profile["id"]))
-                if not room["active"]:
-                    raise HTTPException(409, "教室暫停借用")
-                if row["ends_at"] <= now:
-                    raise HTTPException(409, "借用時段已結束，無法核准")
-                # The same point the worker cancels it at (notification_worker
-                # .expired): a scheduled request may not be approved once it
-                # has started.
-                if row["mode"] == "scheduled" and row["starts_at"] <= now:
-                    raise HTTPException(
-                        409, "申請已逾期（借用已開始），無法核准"
-                    )
-                if await conn.fetchval(
-                    """SELECT EXISTS(SELECT 1 FROM reservations WHERE room_id=$1 AND id<>$2
-                  AND status IN ('approved','checked_out') AND starts_at<$4 AND ends_at>$3)""",
-                    row["room_id"],
-                    row["id"],
-                    row["starts_at"],
-                    row["ends_at"],
-                ):
-                    raise HTTPException(409, "此教室時段已被核准借用")
+                await validate_approval(conn, row, profile, room, now)
             if data.status == "checked_out" and (
                 now < row["starts_at"] - timedelta(minutes=15)
                 or now >= row["ends_at"]
@@ -846,50 +901,187 @@ def create_app(
                     409, "鑰匙交付須於借用開始前 15 分鐘至結束前"
                 )
             await apply_status(
-                conn, row, room, profile, data.status, data.reason, actor, now
+                conn,
+                row,
+                room["name"],
+                room["code"],
+                profile["email"],
+                data.status,
+                data.reason,
+                actor,
+                now,
             )
             rejected = []
-            if data.reject_ids:
-                # Only pending requests of the same room that overlap the one
-                # just approved; anything else (already handled, other room
-                # or time) is left alone.
-                others = await conn.fetch(
-                    """SELECT * FROM reservations WHERE id=ANY($1::uuid[])
-                  AND id<>$2 AND status='pending' AND room_id=$3
-                  AND starts_at<$5 AND ends_at>$4 ORDER BY id FOR UPDATE""",
-                    data.reject_ids,
-                    row["id"],
-                    row["room_id"],
-                    row["starts_at"],
-                    row["ends_at"],
+            for other in others:
+                await apply_status(
+                    conn,
+                    other,
+                    room["name"],
+                    room["code"],
+                    profiles[other["user_id"]]["email"],
+                    "rejected",
+                    data.reject_reason,
+                    actor,
+                    now,
                 )
-                for other in others:
-                    owner = await conn.fetchrow(
-                        "SELECT * FROM profiles WHERE id=$1", other["user_id"]
-                    )
-                    await apply_status(
-                        conn,
-                        other,
-                        room,
-                        owner,
-                        "rejected",
-                        data.reject_reason,
-                        actor,
-                        now,
-                    )
-                    rejected.append(other["id"])
+                rejected.append(other["id"])
             return {
                 **await reservation_detail(conn, reservation_id),
                 "rejected_ids": rejected,
             }
 
+    @app.get("/api/admin/reservations/buildings")
+    async def reservation_buildings(user=Depends(current_admin)):
+        async with app.state.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT building FROM rooms ORDER BY building"
+            )
+        return {"items": [row["building"] for row in rows]}
+
+    async def lock_review_parties(conn, row, others):
+        profiles = {
+            profile["id"]: profile
+            for profile in await conn.fetch(
+                "SELECT * FROM profiles WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                sorted({item["user_id"] for item in [row, *others]}),
+            )
+        }
+        room = await conn.fetchrow(
+            "SELECT * FROM rooms WHERE id=$1 FOR UPDATE", row["room_id"]
+        )
+        return profiles, room
+
+    async def validate_approval(conn, row, profile, room, now):
+        ensure_eligible(profile, await points_for(conn, profile["id"]))
+        if not room["active"]:
+            raise HTTPException(409, "教室暫停借用")
+        if row["ends_at"] <= now:
+            raise HTTPException(409, "借用時段已結束，無法核准")
+        # Match the expiry worker's cutoff for scheduled reservations.
+        if row["mode"] == "scheduled" and row["starts_at"] <= now:
+            raise HTTPException(409, "申請已逾期（借用已開始），無法核准")
+        if await conn.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM reservations WHERE room_id=$1 AND id<>$2
+              AND status IN ('approved','checked_out') AND starts_at<$4 AND ends_at>$3)""",
+            row["room_id"],
+            row["id"],
+            row["starts_at"],
+            row["ends_at"],
+        ):
+            raise HTTPException(409, "此教室時段已被核准借用")
+
+    @app.post("/api/admin/reservations/batch-approve")
+    async def batch_approve(data: BatchSelection, user=Depends(current_admin)):
+        approved_ids = []
+        async with transaction(app.state.pool) as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM reservations
+                   WHERE id=ANY($1::uuid[]) AND status='pending'
+                   ORDER BY id FOR UPDATE""",
+                sorted(data.reservation_ids),
+            )
+            skipped = [
+                {"id": identifier, "reason": "申請已處理或找不到"}
+                for identifier in sorted(
+                    data.reservation_ids.difference(row["id"] for row in rows)
+                )
+            ]
+            # Do not let the batch order choose a winner for the administrator.
+            ends_by_room = {}
+            for row in sorted(rows, key=lambda item: item["starts_at"]):
+                previous_end = ends_by_room.get(row["room_id"])
+                if previous_end is not None and row["starts_at"] < previous_end:
+                    raise HTTPException(
+                        409, "所選申請有同教室時段重疊，請先取消勾選"
+                    )
+                ends_by_room[row["room_id"]] = row["ends_at"]
+
+            # Other batches may review different bookings for the same
+            # people and rooms. Acquire shared resources in a fixed order.
+            profiles = {
+                profile["id"]: profile
+                for profile in await conn.fetch(
+                    "SELECT * FROM profiles WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                    sorted({row["user_id"] for row in rows}),
+                )
+            }
+            rooms = {
+                room["id"]: room
+                for room in await conn.fetch(
+                    "SELECT * FROM rooms WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                    sorted({row["room_id"] for row in rows}),
+                )
+            }
+            for row in rows:
+                try:
+                    async with conn.transaction():
+                        profile = profiles[row["user_id"]]
+                        room = rooms[row["room_id"]]
+                        now = clock()
+                        await validate_approval(conn, row, profile, room, now)
+                        await apply_status(
+                            conn,
+                            row,
+                            room["name"],
+                            room["code"],
+                            profile["email"],
+                            "approved",
+                            None,
+                            user["profile"],
+                            now,
+                        )
+                except HTTPException as cause:
+                    skipped.append({"id": row["id"], "reason": cause.detail})
+                except asyncpg.ExclusionViolationError:
+                    skipped.append(
+                        {"id": row["id"], "reason": "此教室時段已被核准借用"}
+                    )
+                else:
+                    approved_ids.append(row["id"])
+        return {"approved_ids": approved_ids, "skipped": skipped}
+
+    @app.post("/api/admin/reservations/batch-reject")
+    async def batch_reject(data: BatchReject, user=Depends(current_admin)):
+        rejected_ids = []
+        now = clock()
+        async with transaction(app.state.pool) as conn:
+            rows = await conn.fetch(
+                """SELECT r.*, rooms.name AS room_name, rooms.code AS room_code,
+                          profiles.email AS owner_email
+                   FROM reservations r
+                   JOIN rooms ON rooms.id=r.room_id
+                   JOIN profiles ON profiles.id=r.user_id
+                   WHERE r.id=ANY($1::uuid[]) AND r.status='pending'
+                   ORDER BY r.id FOR UPDATE OF r""",
+                sorted(data.reservation_ids),
+            )
+            for row in rows:
+                await apply_status(
+                    conn,
+                    row,
+                    row["room_name"],
+                    row["room_code"],
+                    row["owner_email"],
+                    "rejected",
+                    data.reason,
+                    user["profile"],
+                    now,
+                )
+                rejected_ids.append(row["id"])
+        return {
+            "rejected_ids": rejected_ids,
+            "skipped_ids": sorted(
+                data.reservation_ids.difference(rejected_ids)
+            ),
+        }
+
     async def apply_status(
-        conn, row, room, profile, status, reason, actor, now
+        conn, row, room_name, room_code, owner_email, status, reason, actor, now
     ):
         """Write one reservation's new status, audit it and tell its owner."""
         if status in {"approved", "checked_out"}:
             await ensure_course_free(
-                conn, room["code"], row["starts_at"], row["ends_at"]
+                conn, room_code, row["starts_at"], row["ends_at"]
             )
         await conn.execute(
             """UPDATE reservations SET status=$2,updated_at=$3,
@@ -926,7 +1118,7 @@ def create_app(
             conn,
             row["user_id"],
             "借用狀態更新",
-            f"{room['name']}：{labels[status]}"
+            f"{room_name}：{labels[status]}"
             + (f"。原因：{reason}" if reason else ""),
             now,
             row["id"],
@@ -937,8 +1129,8 @@ def create_app(
                 settings,
                 now,
                 reservation_id=row["id"],
-                recipient=profile["email"],
-                room_name=room["name"],
+                recipient=owner_email,
+                room_name=room_name,
                 starts_at=row["starts_at"],
                 ends_at=row["ends_at"],
                 status=status,
