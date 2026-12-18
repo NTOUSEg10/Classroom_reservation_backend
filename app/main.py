@@ -688,6 +688,8 @@ def create_app(
         keys: bool = False,
         day: date | None = None,
         mine: bool = False,
+        building: str | None = Query(None, max_length=120),
+        room_q: str = Query("", max_length=120),
         user=Depends(current_user),
     ):
         """status: one status. overdue: key handed over and not back 30
@@ -716,6 +718,21 @@ def create_app(
             where.append(f"r.user_id={arg(owner)}")
         if status is not None:
             where.append(f"r.status={arg(status)}")
+        room_filters = []
+        if building:
+            room_filters.append(f"building={arg(building)}")
+        if term := room_q.strip():
+            query = arg(term)
+            room_filters.append(
+                f"(strpos(lower(name),lower({query}))>0"
+                f" OR strpos(lower(code),lower({query}))>0)"
+            )
+        if room_filters:
+            where.append(
+                "r.room_id IN (SELECT id FROM rooms WHERE "
+                + " AND ".join(room_filters)
+                + ")"
+            )
         if overdue:
             where.append(
                 "r.status='checked_out' AND r.key_returned_at IS NULL"
@@ -890,6 +907,14 @@ def create_app(
                 **await reservation_detail(conn, reservation_id),
                 "rejected_ids": rejected,
             }
+
+    @app.get("/api/admin/reservations/buildings")
+    async def reservation_buildings(user=Depends(current_admin)):
+        async with app.state.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT building FROM rooms ORDER BY building"
+            )
+        return {"items": [row["building"] for row in rows]}
 
     @app.post("/api/admin/reservations/batch-reject")
     async def batch_reject(data: BatchReject, user=Depends(current_admin)):

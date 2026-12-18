@@ -56,6 +56,39 @@ async def pending_list(api, auth, admin, **params):
     return response.json()
 
 
+async def test_reservation_room_filters_apply_before_pagination(
+    api, auth, borrower, other_borrower, admin, clock
+):
+    science_room = UUID("11111111-1111-4111-8111-111111111112")
+    engineering = await book(api, auth, borrower, clock)
+    first = await book(api, auth, borrower, clock, room_id=science_room)
+    second = await book(api, auth, other_borrower, clock, room_id=science_room)
+
+    page = await pending_list(
+        api,
+        auth,
+        admin,
+        building="理學院",
+        room_q=" sci-102 ",
+        limit=1,
+        offset=1,
+    )
+    assert page["total"] == 2
+    assert [item["id"] for item in page["items"]] == [second]
+    by_name = await pending_list(api, auth, admin, room_q="工學院")
+    assert [item["id"] for item in by_name["items"]] == [engineering]
+    own = await pending_list(api, auth, borrower, building="理學院")
+    assert [item["id"] for item in own["items"]] == [first]
+
+    path = "/api/admin/reservations/buildings"
+    assert (
+        await api.get(path, headers=auth.headers(borrower))
+    ).status_code == 403
+    response = await api.get(path, headers=auth.headers(admin))
+    assert response.status_code == 200
+    assert {"理學院", "工學院"} <= set(response.json()["items"])
+
+
 async def test_urgent_first_then_first_come_first_served(
     api, db, auth, borrower, other_borrower, admin, clock
 ):
