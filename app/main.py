@@ -59,6 +59,7 @@ from .models import (
     PushSubscription,
     Register,
     ReservationCreate,
+    ReviewCheck,
     Role,
     RoomAvailabilityChange,
     Status,
@@ -85,6 +86,11 @@ from .rules import (
 
 UTC = timezone.utc
 
+# Used by the review filter and the conflict details displayed for each row.
+REVIEW_OVERLAP = """o.room_id=r.room_id AND o.id<>r.id
+    AND o.status IN ('pending','approved','checked_out')
+    AND o.starts_at<r.ends_at AND o.ends_at>r.starts_at"""
+
 
 async def attach_review_info(conn, items, cutoff):
     """For admins: each pending request gets `urgent` and `conflicts`, the
@@ -97,12 +103,10 @@ async def attach_review_info(conn, items, cutoff):
     if not pending:
         return
     rows = await conn.fetch(
-        """SELECT r.id AS for_id,o.id,o.status,p.name AS user_name,
+        f"""SELECT r.id AS for_id,o.id,o.status,p.name AS user_name,
              o.starts_at,o.ends_at,o.created_at,o.purpose,o.attendees
            FROM reservations r
-           JOIN reservations o ON o.room_id=r.room_id AND o.id<>r.id
-             AND o.status IN ('pending','approved','checked_out')
-             AND o.starts_at<r.ends_at AND o.ends_at>r.starts_at
+           JOIN reservations o ON {REVIEW_OVERLAP}
            JOIN profiles p ON p.id=o.user_id
            WHERE r.id=ANY($1::uuid[])
            ORDER BY o.created_at,o.id""",
@@ -693,6 +697,7 @@ def create_app(
         mine: bool = False,
         building: str | None = Query(None, max_length=120),
         room_q: str = Query("", max_length=120),
+        review_check: ReviewCheck | None = None,
         user=Depends(current_user),
     ):
         """status: one status. overdue: key handed over and not back 30
@@ -708,6 +713,8 @@ def create_app(
             if user["profile"]["role"] == "admin" and not mine
             else user["profile"]["id"]
         )
+        if review_check and owner is not None:
+            raise HTTPException(403, "僅管理員可查詢申請的重疊狀態")
         now = clock()
         cutoff = urgent_cutoff(now)
         args: list = []
@@ -721,6 +728,12 @@ def create_app(
             where.append(f"r.user_id={arg(owner)}")
         if status is not None:
             where.append(f"r.status={arg(status)}")
+        if review_check:
+            where.append("r.status='pending'")
+            exists = "EXISTS" if review_check == "overlap" else "NOT EXISTS"
+            where.append(
+                f"{exists} (SELECT 1 FROM reservations o WHERE {REVIEW_OVERLAP})"
+            )
         room_filters = []
         if building:
             room_filters.append(f"building={arg(building)}")

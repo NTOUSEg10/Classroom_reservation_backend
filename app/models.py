@@ -13,6 +13,7 @@ Status = Literal[
 ]
 Role = Literal["borrower", "admin"]
 KeyState = Literal["awaiting_pickup", "unreturned", "overdue"]
+ReviewCheck = Literal["clear", "overlap"]
 
 
 class Input(BaseModel):

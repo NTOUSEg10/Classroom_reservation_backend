@@ -202,12 +202,40 @@ async def test_conflicts_cover_every_page_and_approved_bookings(
         "attendees",
     }
 
+    overlapping = await pending_list(
+        api, auth, admin, review_check="overlap", limit=1, offset=1
+    )
+    assert overlapping["total"] == 2
+    assert [item["id"] for item in overlapping["items"]] == [second]
+    clear = await pending_list(api, auth, admin, review_check="clear")
+    assert clear["total"] == 2
+    assert {item["id"] for item in clear["items"]} == {after, elsewhere}
+
     # Borrowers never see others' bookings through this.
     own = await api.get(
         "/api/reservations", headers=auth.headers(other_borrower)
     )
     assert [item["id"] for item in own.json()["items"]] == [first]
     assert "conflicts" not in own.json()["items"][0]
+    filtered_own = await api.get(
+        "/api/reservations",
+        headers=auth.headers(other_borrower),
+        params={"status": "pending", "review_check": "overlap"},
+    )
+    assert filtered_own.status_code == 403
+
+    cancelled = await api.patch(
+        f"/api/reservations/{approved}/status",
+        headers=auth.headers(admin),
+        json={"status": "cancelled"},
+    )
+    assert cancelled.status_code == 200
+    pending_only = await pending_list(api, auth, admin, review_check="overlap")
+    assert {item["id"] for item in pending_only["items"]} == {first, second}
+    assert all(
+        [item["status"] for item in row["conflicts"]] == ["pending"]
+        for row in pending_only["items"]
+    )
 
 
 async def test_approving_can_reject_the_overlapping_requests(
