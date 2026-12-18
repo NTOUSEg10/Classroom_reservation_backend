@@ -698,6 +698,7 @@ def create_app(
         building: str | None = Query(None, max_length=120),
         room_q: str = Query("", max_length=120),
         review_check: ReviewCheck | None = None,
+        all_pending: bool = False,
         user=Depends(current_user),
     ):
         """status: one status. overdue: key handed over and not back 30
@@ -705,7 +706,8 @@ def create_app(
         as the admins' reminder. keys: what the key desk handles, approved and
         not yet ended or the key out, by start time; day (Taipei) keeps the
         approved ones starting that day and every key still out. mine: only
-        the caller's own (我的借用), admins included."""
+        the caller's own (我的借用), admins included. all_pending returns
+        the entire filtered pending queue for an admin's batch selection."""
         # Borrowers only ever see their own bookings, whatever they ask for.
         # Admins see everyone's (借用管理) unless mine (我的借用).
         owner = (
@@ -715,6 +717,11 @@ def create_app(
         )
         if review_check and owner is not None:
             raise HTTPException(403, "僅管理員可查詢申請的重疊狀態")
+        if all_pending:
+            if owner is not None:
+                raise HTTPException(403, "僅管理員可全選待審申請")
+            if status != "pending":
+                raise HTTPException(422, "全選僅適用於待審申請")
         now = clock()
         cutoff = urgent_cutoff(now)
         args: list = []
@@ -790,6 +797,16 @@ def create_app(
         else:
             order = " ORDER BY r.created_at DESC,r.id"
         async with app.state.pool.acquire() as conn:
+            if all_pending:
+                # A single snapshot for selection; the visible page loads its
+                # own conflict details separately.
+                rows = await conn.fetch(
+                    RESERVATION_SELECT + condition + order, *args
+                )
+                return {
+                    "items": [dict(row) for row in rows],
+                    "total": len(rows),
+                }
             async with conn.transaction(
                 isolation="repeatable_read", readonly=True
             ):
@@ -970,10 +987,27 @@ def create_app(
                     )
                 ends_by_room[row["room_id"]] = row["ends_at"]
 
+            # Other batches may review different bookings for the same
+            # people and rooms. Acquire shared resources in a fixed order.
+            profiles = {
+                profile["id"]: profile
+                for profile in await conn.fetch(
+                    "SELECT * FROM profiles WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                    sorted({row["user_id"] for row in rows}),
+                )
+            }
+            rooms = {
+                room["id"]: room
+                for room in await conn.fetch(
+                    "SELECT * FROM rooms WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                    sorted({row["room_id"] for row in rows}),
+                )
+            }
             for row in rows:
                 try:
                     async with conn.transaction():
-                        profile, room = await lock_review_parties(conn, row)
+                        profile = profiles[row["user_id"]]
+                        room = rooms[row["room_id"]]
                         now = clock()
                         await validate_approval(conn, row, profile, room, now)
                         await apply_status(

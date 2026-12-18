@@ -65,12 +65,11 @@ class StatusChange(Input):
 
 
 class BatchSelection(Input):
-    reservation_ids: set[UUID] = Field(min_length=1, max_length=100)
+    reservation_ids: set[UUID] = Field(min_length=1)
 
 
 class BatchReject(BatchSelection):
-    reservation_ids: set[UUID] = Field(min_length=2, max_length=100)
-    reason: str = Field(min_length=2, max_length=500)
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class UserChange(Input):

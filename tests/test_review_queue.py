@@ -2,6 +2,7 @@
 served; every pending request lists the bookings it overlaps; approving can
 reject those in the same step. Also reading one booking and the grace time."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -87,6 +88,84 @@ async def test_reservation_room_filters_apply_before_pagination(
     response = await api.get(path, headers=auth.headers(admin))
     assert response.status_code == 200
     assert {"理學院", "工學院"} <= set(response.json()["items"])
+
+
+async def test_select_all_pending_keeps_filters_and_allows_reviewing_more_than_100(
+    api, db, auth, borrower, other_borrower, admin, clock
+):
+    science_room = UUID("11111111-1111-4111-8111-111111111112")
+    other_room = await book(api, auth, borrower, clock)
+    approved = await book(
+        api,
+        auth,
+        other_borrower,
+        clock,
+        room_id=science_room,
+        start="2026-10-14T10:00:00+08:00",
+        end="2026-10-14T12:00:00+08:00",
+    )
+    admin_headers = auth.headers(admin)
+    assert (
+        await api.patch(
+            f"/api/reservations/{approved}/status",
+            headers=admin_headers,
+            json={"status": "approved"},
+        )
+    ).status_code == 200
+
+    inserted = await db.fetch(
+        """INSERT INTO reservations
+           (user_id,room_id,starts_at,ends_at,purpose,attendees,mode,request_id)
+           SELECT $1,$2,$3,$4,'全選測試',1,'scheduled',gen_random_uuid()
+           FROM generate_series(1,101) RETURNING id""",
+        UUID(borrower["id"]),
+        science_room,
+        taipei("2026-10-13T10:00"),
+        taipei("2026-10-13T12:00"),
+    )
+    filters = {
+        "building": "理學院",
+        "room_q": " sci-102 ",
+        "review_check": "overlap",
+        "limit": 5,
+    }
+    page = await pending_list(api, auth, admin, **filters)
+    assert page["total"] == 101
+    assert len(page["items"]) == 5
+    everything = await pending_list(
+        api, auth, admin, **filters, offset=5, all_pending="true"
+    )
+    ids = [item["id"] for item in everything["items"]]
+    assert everything["total"] == 101
+    assert set(ids) == {str(row["id"]) for row in inserted}
+
+    forbidden = await api.get(
+        "/api/reservations",
+        headers=auth.headers(borrower),
+        params={"status": "pending", "all_pending": "true"},
+    )
+    assert forbidden.status_code == 403
+    assert (
+        await api.post(
+            "/api/admin/reservations/batch-approve",
+            headers=admin_headers,
+            json={"reservation_ids": ids},
+        )
+    ).status_code == 409
+    rejected = await api.post(
+        "/api/admin/reservations/batch-reject",
+        headers=admin_headers,
+        json={"reservation_ids": ids, "reason": "滿"},
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert set(rejected.json()["rejected_ids"]) == set(ids)
+    assert rejected.json()["skipped_ids"] == []
+    assert (
+        await db.fetchval(
+            "SELECT status FROM reservations WHERE id=$1", UUID(other_room)
+        )
+        == "pending"
+    )
 
 
 async def test_urgent_first_then_first_come_first_served(
@@ -339,7 +418,7 @@ async def test_batch_reject_uses_one_reason_and_skips_processed_requests(
     assert (
         await api.post(path, headers=auth.headers(borrower), json=payload)
     ).status_code == 403
-    for changes in ({"reason": "   "}, {"reservation_ids": [first, first]}):
+    for changes in ({"reason": "   "}, {"reservation_ids": []}):
         assert (
             await api.post(path, headers=headers, json={**payload, **changes})
         ).status_code == 422
@@ -366,6 +445,25 @@ async def test_batch_reject_uses_one_reason_and_skips_processed_requests(
     assert await db.fetchval("SELECT count(*) FROM notifications") == (
         notification_count + 2
     )
+
+
+async def test_batch_reject_accepts_one_request_with_a_one_character_reason(
+    api, db, auth, borrower, admin, clock
+):
+    identifier = await book(api, auth, borrower, clock)
+    response = await api.post(
+        "/api/admin/reservations/batch-reject",
+        headers=auth.headers(admin),
+        json={"reservation_ids": [identifier], "reason": " 滿 "},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"rejected_ids": [identifier], "skipped_ids": []}
+    row = await db.fetchrow(
+        "SELECT status,decision_reason FROM reservations WHERE id=$1",
+        UUID(identifier),
+    )
+    assert row["status"] == "rejected"
+    assert row["decision_reason"] == "滿"
 
 
 async def test_batch_approve_leaves_every_request_pending_when_selection_overlaps(
@@ -423,6 +521,51 @@ async def test_batch_approve_accepts_one_remaining_selection(
     )
     assert response.status_code == 200, response.text
     assert response.json() == {"approved_ids": [booking], "skipped": []}
+
+
+async def test_parallel_batches_can_approve_requests_across_the_same_rooms(
+    api, db, auth, borrower, other_borrower, admin
+):
+    science_room = UUID("11111111-1111-4111-8111-111111111112")
+    schedules = [
+        (borrower, ROOM_ID, "10:00", "12:00"),
+        (other_borrower, science_room, "10:00", "12:00"),
+        (other_borrower, science_room, "14:00", "16:00"),
+        (borrower, ROOM_ID, "14:00", "16:00"),
+    ]
+    ids = [UUID(int=index) for index in range(1, 5)]
+    await db.executemany(
+        """INSERT INTO reservations
+           (id,user_id,room_id,starts_at,ends_at,purpose,attendees,mode,request_id)
+           VALUES ($1,$2,$3,$4,$5,'並行審核測試',1,'scheduled',gen_random_uuid())""",
+        [
+            (
+                identifier,
+                UUID(user["id"]),
+                room,
+                taipei(f"2026-10-13T{start}"),
+                taipei(f"2026-10-13T{end}"),
+            )
+            for identifier, (user, room, start, end) in zip(ids, schedules)
+        ],
+    )
+    batches = [
+        [str(identifier) for identifier in ids[index : index + 2]]
+        for index in (0, 2)
+    ]
+    responses = await asyncio.gather(
+        *(
+            api.post(
+                "/api/admin/reservations/batch-approve",
+                headers=auth.headers(admin),
+                json={"reservation_ids": batch},
+            )
+            for batch in batches
+        )
+    )
+    for response, batch in zip(responses, batches):
+        assert response.status_code == 200, response.text
+        assert response.json() == {"approved_ids": batch, "skipped": []}
 
 
 async def test_batch_approve_reports_unavailable_items_and_applies_valid_ones(
