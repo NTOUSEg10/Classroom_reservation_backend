@@ -14,6 +14,9 @@ CREATE TABLE public.profiles (
   email text NOT NULL UNIQUE CHECK (email = lower(email)),
   phone text NOT NULL,
   department text NOT NULL,
+  study_program text,
+  study_year smallint CHECK (study_year > 0),
+  class_name text CHECK (length(class_name) BETWEEN 1 AND 40),
   institutional_id text NOT NULL UNIQUE,
   role text NOT NULL DEFAULT 'borrower' CHECK (role IN ('borrower','admin')),
   verified boolean NOT NULL DEFAULT false,
@@ -177,7 +180,8 @@ END $$;
 GRANT USAGE ON SCHEMA public TO ntou_backend;
 GRANT SELECT ON public.profiles,public.rooms,public.reservations,public.violations,public.notifications,public.push_subscriptions,public.audit_logs TO ntou_backend;
 GRANT INSERT ON public.profiles,public.reservations,public.violations,public.notifications,public.push_subscriptions,public.audit_logs TO ntou_backend;
-GRANT UPDATE (verified,suspended) ON public.profiles TO ntou_backend;
+GRANT UPDATE (name,phone,department,study_program,study_year,class_name,verified,suspended)
+  ON public.profiles TO ntou_backend;
 GRANT UPDATE ON public.reservations,public.violations,public.notifications TO ntou_backend;
 GRANT UPDATE(map_path,active) ON public.rooms TO ntou_backend;
 GRANT DELETE ON public.push_subscriptions TO ntou_backend;

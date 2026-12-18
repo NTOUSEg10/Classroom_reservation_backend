@@ -76,6 +76,112 @@ async def test_google_identity_onboards_without_roster_or_auth_mutation(
     }
 
 
+async def test_update_me_saves_own_contact_and_preserves_other_fields(
+    api, auth, borrower, other_borrower
+):
+    headers = auth.headers(borrower)
+    other_headers = auth.headers(other_borrower)
+    original = (await api.get("/api/me", headers=headers)).json()
+    other_original = (await api.get("/api/me", headers=other_headers)).json()
+
+    edited_name = await api.patch(
+        "/api/me", headers=headers, json={"name": " 更正姓名 "}
+    )
+    assert edited_name.status_code == 200, edited_name.text
+    assert edited_name.json() == {**original, "name": "更正姓名"}
+
+    edited_phone = await api.patch(
+        "/api/me", headers=headers, json={"phone": " +886 912-345-678 "}
+    )
+    assert edited_phone.status_code == 200, edited_phone.text
+    expected = {**original, "name": "更正姓名", "phone": "+886 912-345-678"}
+    assert edited_phone.json() == expected
+    assert (await api.get("/api/me", headers=headers)).json() == expected
+    assert (
+        await api.get("/api/me", headers=other_headers)
+    ).json() == other_original
+
+
+async def test_update_me_saves_and_clears_academic_affiliation(
+    api, auth, borrower
+):
+    headers = auth.headers(borrower)
+    original = (await api.get("/api/me", headers=headers)).json()
+    student = {
+        "department": "資訊工程學系",
+        "program": "學士班",
+        "year": 5,
+        "class_name": "甲班",
+    }
+    response = await api.patch(
+        "/api/me", headers=headers, json={"affiliation": student}
+    )
+    assert response.status_code == 200, response.text
+    expected = {
+        **original,
+        "department": student["department"],
+        "study_program": student["program"],
+        "study_year": 5,
+        "class_name": "甲班",
+    }
+    assert response.json() == expected
+    renamed = await api.patch(
+        "/api/me", headers=headers, json={"name": "更正姓名"}
+    )
+    assert renamed.json() == {**expected, "name": "更正姓名"}
+
+    staff = {"department": "師資培育中心", "program": "不適用（教職員）"}
+    response = await api.patch(
+        "/api/me", headers=headers, json={"affiliation": staff}
+    )
+    assert response.status_code == 200, response.text
+    assert (await api.get("/api/me", headers=headers)).json() == {
+        **expected,
+        "name": "更正姓名",
+        "department": staff["department"],
+        "study_program": staff["program"],
+        "study_year": None,
+        "class_name": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"name": " "},
+        {"name": None},
+        {"phone": "123"},
+        {"phone": "0912ABC678"},
+        {"phone": None},
+        {"name": "更正姓名", "id": str(uuid4())},
+        {"name": "更正姓名", "role": "admin"},
+        {"name": "更正姓名", "email": "other@email.ntou.edu.tw"},
+        {"name": "更正姓名", "institutional_id": "NEW12345"},
+        {"name": "更正姓名", "department": "其他系所"},
+    ],
+)
+async def test_update_me_rejects_invalid_or_read_only_fields(
+    api, auth, borrower, changes
+):
+    headers = auth.headers(borrower)
+    original = (await api.get("/api/me", headers=headers)).json()
+    assert (
+        await api.patch("/api/me", headers=headers, json=changes)
+    ).status_code == 422
+    assert (await api.get("/api/me", headers=headers)).json() == original
+
+
+async def test_update_me_requires_a_signed_in_user_with_a_profile(api, auth):
+    changes = {"name": "更正姓名"}
+    assert (await api.patch("/api/me", json=changes)).status_code == 401
+    user = auth.add_user("new-profile@email.ntou.edu.tw")
+    response = await api.patch(
+        "/api/me", headers=auth.headers(user), json=changes
+    )
+    assert response.status_code == 403
+
+
 async def test_onboarding_retry_preserves_existing_admin_and_suspension(
     api, db, auth, admin
 ):

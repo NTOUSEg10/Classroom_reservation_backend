@@ -29,6 +29,7 @@ from .auth import (
     response_json,
     supabase_request,
 )
+from .campus_units import DEPARTMENT_PROGRAMS, STAFF_PROGRAM
 from .config import Settings, database_ssl_context
 from .course_schedule import (
     SYNC_LOCK,
@@ -55,6 +56,7 @@ from .models import (
     BatchReject,
     BatchSelection,
     KeyState,
+    ProfileUpdate,
     PushDelete,
     PushSubscription,
     Register,
@@ -358,6 +360,8 @@ def create_app(
             "vapid_public_key": settings.vapid_public_key,
             "demo_data": settings.demo_data,
             "return_grace_minutes": RETURN_GRACE_PERIOD // timedelta(minutes=1),
+            "department_programs": DEPARTMENT_PROGRAMS,
+            "staff_program": STAFF_PROGRAM,
         }
 
     @app.get("/api/auth/identity")
@@ -419,6 +423,39 @@ def create_app(
     @app.get("/api/me")
     async def me(user=Depends(current_user)):
         return user["profile"]
+
+    @app.patch("/api/me")
+    async def update_me(data: ProfileUpdate, user=Depends(current_user)):
+        profile = user["profile"]
+        affiliation = data.affiliation
+        async with transaction(app.state.pool) as conn:
+            result = await conn.fetchrow(
+                """UPDATE profiles
+                   SET name=COALESCE($2,name), phone=COALESCE($3,phone),
+                       department=COALESCE($5,department),
+                       study_program=CASE WHEN $5::text IS NULL THEN study_program ELSE $6 END,
+                       study_year=CASE WHEN $5::text IS NULL THEN study_year ELSE $7 END,
+                       class_name=CASE WHEN $5::text IS NULL THEN class_name ELSE $8 END
+                   WHERE id=$1 AND email=$4 RETURNING *""",
+                profile["id"],
+                data.name,
+                data.phone,
+                profile["email"],
+                affiliation.department if affiliation else None,
+                affiliation.program if affiliation else None,
+                affiliation.year if affiliation else None,
+                affiliation.class_name if affiliation else None,
+            )
+            if not result:
+                raise HTTPException(403, "帳號資料已變更，請重新確認")
+            await audit(
+                conn,
+                profile["id"],
+                "update_profile",
+                clock(),
+                target_user_id=profile["id"],
+            )
+        return dict(result)
 
     @app.post("/api/me/verify")
     async def verify(data: Verify, user=Depends(current_user)):

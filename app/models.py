@@ -1,11 +1,20 @@
 import base64
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal, Self
 from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+
+from .campus_units import DEPARTMENT_PROGRAMS, STAFF_PROGRAM
 
 
 Status = Literal[
@@ -20,9 +29,15 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+ContactName = Annotated[str, Field(min_length=1, max_length=80)]
+ContactPhone = Annotated[
+    str, Field(min_length=8, max_length=24, pattern=r"^\+?[0-9 ()-]+$")
+]
+
+
 class Register(Input):
-    name: str = Field(min_length=1, max_length=80)
-    phone: str = Field(min_length=8, max_length=24, pattern=r"^\+?[0-9 ()-]+$")
+    name: ContactName
+    phone: ContactPhone
     department: str = Field(min_length=1, max_length=100)
     institutional_id: str = Field(pattern=r"^[A-Za-z0-9]{6,16}$")
 
@@ -33,6 +48,50 @@ class Register(Input):
         if not value:
             raise ValueError("欄位不可空白")
         return value
+
+
+class AcademicAffiliation(Input):
+    department: str
+    program: str
+    year: int | None = Field(default=None, strict=True, ge=1, le=32767)
+    class_name: str | None = Field(default=None, min_length=1, max_length=40)
+
+    @model_validator(mode="after")
+    def validate_program_and_year(self) -> Self:
+        programs = DEPARTMENT_PROGRAMS.get(self.department)
+        if programs is None:
+            raise ValueError("請選擇有效的系所或單位")
+        if self.program == STAFF_PROGRAM:
+            if self.year is not None or self.class_name is not None:
+                raise ValueError("教職員不需填寫年級與班級")
+        elif self.program not in programs:
+            raise ValueError("請選擇該系所提供的學制")
+        elif self.year is None:
+            raise ValueError("請填寫年級")
+        return self
+
+
+class ProfileUpdate(Input):
+    name: ContactName | None = None
+    phone: ContactPhone | None = None
+    affiliation: AcademicAffiliation | None = None
+
+    @field_validator("name", "phone", "affiliation")
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("欄位不可空白")
+        return value
+
+    @model_validator(mode="after")
+    def require_profile_change(self) -> Self:
+        if (
+            self.name is None
+            and self.phone is None
+            and self.affiliation is None
+        ):
+            raise ValueError("請提供要更新的基本資料")
+        return self
 
 
 class Verify(Input):
