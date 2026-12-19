@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import timedelta
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from app.main import create_app
 from app.notification_email import queue_notification_email
 from notification_worker.email import RETRY_WINDOW, dispatch_next_email
-from tests.harness import NOW, ROOT, booking_payload, settings_for
+from tests.harness import NOW, ROOM_ID, ROOT, booking_payload, settings_for
 
 
 @pytest.fixture
@@ -113,6 +114,9 @@ async def test_review_sends_one_email_to_applicant(
     assert mail["to"] == [borrower["email"]]
     assert mail["from"] == email_settings.resend_from_email
     assert label in mail["subject"] and booking["room_name"] in mail["text"]
+    # The HTML twin carries the site's look and the same facts.
+    assert "海大教室借用" in mail["html"] and "#1f3460" in mail["html"]
+    assert booking["room_name"] in mail["html"]
     assert (
         "2026/10/13 10:00" in mail["text"] and "/reservations" in mail["text"]
     )
@@ -312,3 +316,107 @@ async def test_migration_preserves_jobs_and_disabled_email_skips_queue(
     email_settings.resend_api_key = ""
     await queue_sample(db, email_settings)
     assert await db.fetchval("SELECT count(*) FROM email_outbox") == 0
+
+
+async def outbox(db, key):
+    payload = await db.fetchval(
+        "SELECT payload FROM email_outbox WHERE event_key=$1", key
+    )
+    return json.loads(payload) if payload else None
+
+
+async def test_admin_cancel_emails_the_borrower_with_the_reason(
+    email_api, db, auth, borrower, admin
+):
+    booked = []
+    for start, end in (("10:00", "11:00"), ("13:00", "14:00")):
+        response = await email_api.post(
+            "/api/reservations",
+            headers=auth.headers(borrower),
+            json=booking_payload(
+                start=f"2026-10-13T{start}:00+08:00",
+                end=f"2026-10-13T{end}:00+08:00",
+            ),
+        )
+        assert response.status_code == 201, response.text
+        booked.append(response.json())
+    by_admin, by_self = booked
+    approved = await email_api.patch(
+        f"/api/reservations/{by_admin['id']}/status",
+        headers=auth.headers(admin),
+        json={"status": "approved"},
+    )
+    assert approved.status_code == 200, approved.text
+    cancelled = await email_api.patch(
+        f"/api/reservations/{by_admin['id']}/status",
+        headers=auth.headers(admin),
+        json={"status": "cancelled", "reason": "教室臨時維修"},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    mail = await outbox(db, f"reservation-decision/{by_admin['id']}/cancelled")
+    assert mail["to"] == [borrower["email"]]
+    assert "已取消" in mail["subject"]
+    assert "原因：教室臨時維修" in mail["text"]
+    assert by_admin["room_name"] in mail["text"]
+
+    # The borrower's own cancel sends nothing.
+    own = await email_api.patch(
+        f"/api/reservations/{by_self['id']}/status",
+        headers=auth.headers(borrower),
+        json={"status": "cancelled"},
+    )
+    assert own.status_code == 200, own.text
+    assert (
+        await outbox(db, f"reservation-decision/{by_self['id']}/cancelled")
+        is None
+    )
+
+
+async def test_room_closure_cancel_emails_the_borrower(
+    email_api, db, auth, borrower, admin
+):
+    response = await email_api.post(
+        "/api/reservations",
+        headers=auth.headers(borrower),
+        json=booking_payload(),
+    )
+    assert response.status_code == 201, response.text
+    booking = response.json()
+    closure = await email_api.post(
+        "/api/admin/room-closures",
+        headers=auth.headers(admin),
+        json={
+            "id": str(uuid4()),
+            "room_ids": [str(ROOM_ID)],
+            "starts_at": "2026-10-13T09:00:00+08:00",
+            "ends_at": "2026-10-13T17:00:00+08:00",
+            "reason": "颱風停借",
+            "cancel_ids": [booking["id"]],
+        },
+    )
+    assert closure.status_code == 201, closure.text
+    mail = await outbox(db, f"reservation-decision/{booking['id']}/cancelled")
+    assert mail["to"] == [borrower["email"]]
+    assert "原因：颱風停借" in mail["text"]
+
+
+async def test_restoring_an_account_emails_once_per_restore(
+    email_api, db, auth, borrower, admin
+):
+    headers = auth.headers(admin)
+    for suspended in (True, False, False):
+        response = await email_api.patch(
+            f"/api/admin/users/{borrower['id']}",
+            headers=headers,
+            json={"suspended": suspended},
+        )
+        assert response.status_code == 200, response.text
+    rows = await db.fetch(
+        "SELECT payload FROM email_outbox"
+        " WHERE event_key LIKE 'account-restored/%'"
+    )
+    # Restoring an account that is not suspended sends nothing.
+    assert len(rows) == 1
+    mail = json.loads(rows[0]["payload"])
+    assert mail["to"] == [borrower["email"]]
+    assert "已恢復" in mail["subject"]

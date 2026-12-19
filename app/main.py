@@ -74,7 +74,8 @@ from .models import (
 )
 from notification_worker.overdue import RETURN_GRACE_PERIOD
 from .notification_email import (
-    queue_notification_email,
+    Card,
+    queue_card_email,
     queue_reservation_decision,
 )
 from .room_closures import (
@@ -152,7 +153,6 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings()
     clock = clock or (lambda: datetime.now(UTC))
-    notifications_url = settings.frontend_origin.rstrip("/") + "/notifications"
 
     @asynccontextmanager
     async def lifespan(app):
@@ -1274,7 +1274,14 @@ def create_app(
             now,
             row["id"],
         )
-        if status in {"approved", "rejected"}:
+        # A borrower's own cancel needs no mail; an admin's (one booking or a
+        # room closure) does, as they may not open the site before coming.
+        cancelled_for_them = (
+            status == "cancelled"
+            and actor["role"] == "admin"
+            and actor["id"] != row["user_id"]
+        )
+        if status in {"approved", "rejected"} or cancelled_for_them:
             await queue_reservation_decision(
                 conn,
                 settings,
@@ -1285,6 +1292,7 @@ def create_app(
                 starts_at=row["starts_at"],
                 ends_at=row["ends_at"],
                 status=status,
+                reason=reason,
             )
 
     @app.get("/api/admin/users")
@@ -1370,16 +1378,37 @@ def create_app(
                 now,
             )
             if data.suspended and not profile["suspended"]:
-                await queue_notification_email(
+                await queue_card_email(
                     conn,
                     settings,
                     now,
                     recipient=profile["email"],
                     event_key=f"account-suspension/{user_id}/{uuid4()}",
                     subject="海大教室借用｜借用資格已停權",
-                    message=(
-                        "管理員已暫停您的教室借用資格。如有疑問，請洽平台管理員。\n"
-                        f"查看通知中心：{notifications_url}"
+                    card=Card(
+                        tone="busy",
+                        chip="已停權",
+                        title="您的借用資格已暫停",
+                        lead="暫停期間無法申請借用教室。如有疑問，請洽平台管理員。",
+                        action="查看通知中心",
+                        path="/notifications",
+                    ),
+                )
+            if not data.suspended and profile["suspended"]:
+                await queue_card_email(
+                    conn,
+                    settings,
+                    now,
+                    recipient=profile["email"],
+                    event_key=f"account-restored/{user_id}/{uuid4()}",
+                    subject="海大教室借用｜借用資格已恢復",
+                    card=Card(
+                        tone="ok",
+                        chip="已恢復",
+                        title="您的借用資格已恢復",
+                        lead="現在可以再次申請借用教室。",
+                        action="查詢教室",
+                        path="/",
                     ),
                 )
         return dict(result)
@@ -1439,19 +1468,36 @@ def create_app(
                 now,
                 data.reservation_id,
             )
-            message = (
-                f"管理員新增 {data.points} 點違規，目前累計 {total_points} 點。"
-            )
-            if total_points >= 3 and not profile["suspended"]:
-                message += "\n有效違規達 3 點，您的教室借用資格已暫停。"
-            await queue_notification_email(
+            # The mail that crosses 3 points also says the account is now
+            # suspended (no separate suspension mail).
+            suspends = total_points >= 3 and not profile["suspended"]
+            await queue_card_email(
                 conn,
                 settings,
                 now,
                 recipient=profile["email"],
                 event_key=f"violation-created/{result['id']}",
                 subject="海大教室借用｜違規紀錄更新",
-                message=f"{message}\n查看通知中心及違規原因：{notifications_url}",
+                card=Card(
+                    tone="busy" if suspends else "wait",
+                    chip="已停權" if suspends else "違規記點",
+                    title="您的借用資格已暫停"
+                    if suspends
+                    else "您有一筆新的違規紀錄",
+                    lead=f"管理員新增 {data.points} 點違規。"
+                    + (
+                        "有效違規已達 3 點，您的教室借用資格已暫停。"
+                        if suspends
+                        else "有效違規達 3 點會暫停借用資格。"
+                    ),
+                    action="查看通知中心",
+                    path="/notifications",
+                    rows=(
+                        ("本次記點", f"{data.points} 點"),
+                        ("目前累計", f"{total_points} / 3 點"),
+                        ("原因", data.reason),
+                    ),
+                ),
             )
         return dict(result)
 
