@@ -113,6 +113,24 @@ Storage room-maps 是 private bucket，僅接受 ≤2MB PNG/WebP；管理員 API
 python -m scripts.import_floor_plans data/floor-plans.json --apply
 ```
 
+## 在本機管理資料庫
+
+不用到 Supabase 網頁貼 SQL。把 owner 連線字串（Supabase → Connect，`postgres` 使用者）放進 Git 忽略的 `.local/db.env`：
+
+```dotenv
+DATABASE_MIGRATION_URL=postgresql://postgres.<project-ref>:<password>@<host>:5432/postgres
+```
+
+```powershell
+python -m scripts.db backup     # pg_dump 到 .local/backups/（需要 Docker）
+python -m scripts.db status     # 哪些 migration 已套用、哪些待套用
+python -m scripts.db migrate    # 依序套用 supabase/migrations/ 裡待套用的檔案
+```
+
+已套用的版本記在 `supabase_migrations.schema_migrations`（與 Supabase CLI 同一張表）。之前在網頁手動套用過的資料庫，第一次先用 `baseline --through <版本>` 把已手動套用的檔案標成已套用（只標記、不執行），其餘再用 `migrate` 套用。
+
+`rebuild --confirm <host>` 會刪掉 public 裡所有資料表與函式，從 `schema.sql`＋`auth-hook.sql` 重建（不放示範資料）；必須先有一小時內的 `backup`。重建後要重新同步課表、匯入教室與平面圖，管理員也要重新設定。
+
 ## 部署與維運
 
 前端獨立 npm ci／npm run build，再交付 build 產物。compose 的 FRONTEND_BUILD_DIR 可指定路徑，預設同層 `../frontend/build`；後端映像不包含前端原始碼、tests 或 secrets。
