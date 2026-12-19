@@ -566,7 +566,7 @@ def create_app(
         async with app.state.pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT * FROM rooms WHERE active AND ($1::text IS NULL OR building=$1)
-              AND capacity>=$2 AND ($3::text[] IS NULL OR equipment @> $3) ORDER BY building,code""",
+              AND (capacity IS NULL OR capacity>=$2) AND ($3::text[] IS NULL OR equipment @> $3) ORDER BY building,code""",
                 building,
                 capacity,
                 equipment,
@@ -593,7 +593,7 @@ def create_app(
                 AND r.status IN ('approved','checked_out') AND r.starts_at<$2 AND r.ends_at>$1)
                 AND NOT EXISTS(SELECT 1 FROM room_course_blocks(rooms.code,$1,$2))
                 AND NOT EXISTS(SELECT 1 FROM room_closure_blocks(rooms.id,$1,$2)) AS available
-              FROM rooms WHERE active AND ($3::text IS NULL OR building=$3) AND capacity>=$4
+              FROM rooms WHERE active AND ($3::text IS NULL OR building=$3) AND (capacity IS NULL OR capacity>=$4)
               AND ($5::text[] IS NULL OR equipment @> $5) ORDER BY building,code""",
                 start,
                 end,
@@ -606,6 +606,78 @@ def create_app(
                 *(attach_map(r, request) for r in rows)
             )
         }
+
+    @app.get("/api/floor-plans")
+    async def floor_plans():
+        # Public like the room list: vector plans plus each placed room's
+        # corners, built as JSON in one query (a few KB for all buildings).
+        async with app.state.pool.acquire() as conn:
+            items = await conn.fetchval(
+                """SELECT coalesce(json_agg(json_build_object(
+                  'id',p.id,'label',p.label,'building_codes',p.building_codes,
+                  'floor',p.floor,'view_box',p.view_box,'shapes',p.shapes,
+                  'rooms',coalesce((SELECT json_agg(json_build_object(
+                    'code',s.room_code,'points',s.points) ORDER BY s.room_code)
+                    FROM room_plan_shapes s WHERE s.floor_plan_id=p.id),'[]'))
+                  ORDER BY p.id),'[]')::text
+                FROM floor_plans p"""
+            )
+        return Response(
+            '{"items":' + items + "}", media_type="application/json"
+        )
+
+    @app.get("/api/rooms/schedules")
+    async def schedules(start: datetime, end: datetime, pending: bool = False):
+        # Every active room's /schedule for one day in three set queries:
+        # the homepage draws a day bar per room, and a request per room
+        # flooded the pool once the full classroom list was imported.
+        validate_interval(start, end, max_days=1)
+        async with app.state.pool.acquire() as conn:
+            # One snapshot for all four reads: a room switched on or off
+            # between them would otherwise be missing from the id list.
+            async with conn.transaction(
+                isolation="repeatable_read", readonly=True
+            ):
+                ids = await conn.fetch("SELECT id FROM rooms WHERE active")
+                rows = await conn.fetch(
+                    """SELECT r.room_id,r.id,r.starts_at,r.ends_at,r.status
+                  FROM reservations r JOIN rooms ON rooms.id=r.room_id AND rooms.active
+                  WHERE r.starts_at<$2 AND r.ends_at>$1
+                  AND (r.status IN ('approved','checked_out') OR ($3 AND r.status='pending'))
+                  ORDER BY r.starts_at""",
+                    start,
+                    end,
+                    pending,
+                )
+                courses = await conn.fetch(
+                    """SELECT rooms.id AS room_id,b.* FROM rooms
+                  CROSS JOIN LATERAL room_course_blocks(rooms.code,$1,$2) b
+                  WHERE rooms.active ORDER BY b.starts_at""",
+                    start,
+                    end,
+                )
+                closures = await conn.fetch(
+                    """SELECT rooms.id AS room_id,b.* FROM rooms
+                  CROSS JOIN LATERAL room_closure_blocks(rooms.id,$1,$2) b
+                  WHERE rooms.active ORDER BY b.starts_at,b.id""",
+                    start,
+                    end,
+                )
+        items = {
+            str(row["id"]): {"items": [], "courses": [], "closures": []}
+            for row in ids
+        }
+        for key, found in (
+            ("items", rows),
+            ("courses", courses),
+            ("closures", closures),
+        ):
+            for row in found:
+                entry = dict(row)
+                room = items.get(str(entry.pop("room_id")))
+                if room is not None:
+                    room[key].append(entry)
+        return {"items": items}
 
     @app.get("/api/rooms/{room_id}/schedule")
     async def schedule(
@@ -692,7 +764,11 @@ def create_app(
             )
             if not room or not room["active"]:
                 raise HTTPException(404, "教室不存在或暫停借用")
-            if data.attendees > room["capacity"]:
+            # Unknown capacity (not provided yet): the admin checks on review.
+            if (
+                room["capacity"] is not None
+                and data.attendees > room["capacity"]
+            ):
                 raise HTTPException(422, "借用人數超過教室容量")
             await ensure_room_open(
                 conn, data.room_id, data.starts_at, data.ends_at

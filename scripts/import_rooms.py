@@ -52,7 +52,7 @@ class RoomRow(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     building: str = Field(min_length=1, max_length=100)
     floor: int = Field(ge=-20, le=100)
-    capacity: int = Field(ge=1, le=1000)
+    capacity: int | None = Field(ge=1, le=1000)
     equipment: list[str] = Field(max_length=20)
     latitude: float | None = Field(ge=-90, le=90, allow_inf_nan=False)
     longitude: float | None = Field(ge=-180, le=180, allow_inf_nan=False)
@@ -88,6 +88,9 @@ def parse_row(values: dict[str, str], line: int) -> RoomRow:
     parsed: dict = dict(values)
     try:
         for key in ("floor", "capacity"):
+            if key == "capacity" and not values[key]:
+                parsed[key] = None  # not provided by the school yet
+                continue
             if not re.fullmatch(r"-?(0|[1-9][0-9]*)", values[key]):
                 raise ValueError
             parsed[key] = int(values[key])
@@ -195,6 +198,11 @@ async def import_rooms(connection, rooms: list[RoomRow]) -> None:
 
 
 async def apply_rooms(rooms: list[RoomRow]) -> None:
+    await apply_with_owner(lambda connection: import_rooms(connection, rooms))
+
+
+async def apply_with_owner(work) -> None:
+    """Run work(connection) over the owner connection in DATABASE_MIGRATION_URL."""
     url = os.environ.get("DATABASE_MIGRATION_URL", "")
     if not url:
         raise RoomImportError(
@@ -222,7 +230,7 @@ async def apply_rooms(rooms: list[RoomRow]) -> None:
             url, ssl=tls, timeout=10, command_timeout=30
         )
         try:
-            await import_rooms(connection, rooms)
+            await work(connection)
         finally:
             await connection.close()
     except RoomImportError:

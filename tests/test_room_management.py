@@ -108,3 +108,27 @@ async def test_room_availability_keeps_existing_bookings_and_map(
         pending_endpoint, headers=admin_headers, json={"status": "approved"}
     )
     assert approved.status_code == 200, approved.text
+
+
+async def test_room_without_capacity_is_listed_and_bookable(
+    api, auth, borrower, db
+):
+    await db.execute("UPDATE rooms SET capacity=NULL WHERE id=$1", ROOM_ID)
+    listed = await api.get("/api/rooms", params={"capacity": 500})
+    assert [room["id"] for room in listed.json()["items"]] == [str(ROOM_ID)]
+    assert listed.json()["items"][0]["capacity"] is None
+    available = await api.get(
+        "/api/rooms/availability",
+        params={
+            "start": "2026-10-13T10:00:00+08:00",
+            "end": "2026-10-13T12:00:00+08:00",
+            "capacity": 500,
+        },
+    )
+    assert str(ROOM_ID) in [room["id"] for room in available.json()["items"]]
+    booked = await api.post(
+        "/api/reservations",
+        headers=auth.headers(borrower),
+        json=booking_payload(attendees=300),
+    )
+    assert booked.status_code == 201, booked.text

@@ -156,3 +156,19 @@ async def test_imported_metadata_is_queryable_through_existing_public_api(
         f"/api/rooms/{rooms[0]['id']}/schedule", params=interval
     )
     assert schedule.status_code == 200 and schedule.json()["items"] == []
+
+
+def test_blank_capacity_imports_as_unknown():
+    from scripts.import_rooms import HEADERS, parse_row
+
+    values = {key: "" for key in HEADERS}
+    values.update(
+        code="INS203",
+        name="資工系館 203",
+        building="資工系館",
+        floor="2",
+        location_text="資工系館 2 樓",
+        location_verified="false",
+        active="true",
+    )
+    assert parse_row(values, 2).capacity is None
