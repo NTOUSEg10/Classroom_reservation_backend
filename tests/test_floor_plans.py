@@ -1,12 +1,8 @@
 import json
-from pathlib import Path
-
 import pytest
 
 from scripts.import_floor_plans import import_plans, read_plans
 from scripts.import_rooms import RoomImportError
-
-SEED = Path(__file__).resolve().parents[1] / "data" / "floor-plans.json"
 
 
 def plan_file(tmp_path, **changes):
@@ -97,23 +93,6 @@ async def test_reimport_replaces_a_plans_rooms(db, tmp_path):
     assert [(row["room_code"], json.loads(row["points"])) for row in rows] == [
         ("TST203", moved)
     ]
-
-
-@pytest.mark.asyncio
-async def test_app_role_cannot_change_floor_plans(pool):
-    async with pool.acquire() as conn:
-        with pytest.raises(Exception, match="permission denied"):
-            await conn.execute(
-                "INSERT INTO floor_plans(id,label,building_codes,floor,view_box) "
-                "VALUES('x','x','{TST}',1,'{0,0,1,1}')"
-            )
-
-
-def test_seed_file_is_valid():
-    plans = read_plans(SEED)
-    assert {plan.id for plan in plans} == {"eng2a-2f", "ecg-1f"}
-    codes = {room.code for plan in plans for room in plan.rooms}
-    assert {"INS203", "EE2207", "ECG109"} <= codes
 
 
 @pytest.mark.parametrize(

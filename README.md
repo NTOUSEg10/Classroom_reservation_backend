@@ -107,10 +107,18 @@ DISPATCH_SECRET 是自行產生的隨機共享密鑰：
 
 Storage room-maps 是 private bucket，僅接受 ≤2MB PNG/WebP；管理員 API 回短效 signed URL。無校方圖資時顯示同源 SVG 示意圖及持續可見的文字位置，2 秒失敗降級。示範位置需校方確認後更新 location_verified。
 
-樓層平面圖是向量資料（`GET /api/floor-plans`，公開唯讀），由牆上逃生圖照片描出，存在 [data/floor-plans.json](data/floor-plans.json)；教室用代碼對應位置，重建 rooms 表不影響。既有資料庫先套用 [平面圖遷移](supabase/migrations/20261225000000_floor_plans.sql)，再以 owner 連線匯入（不加 `--apply` 只驗證）：
+樓層平面圖是向量資料（`GET /api/floor-plans`，公開唯讀），教室用代碼對應位置，重建 rooms 表不影響。管理員在前端「平面圖」頁建立：
+
+1. 上傳牆上逃生圖的照片（`POST /api/admin/floor-plans/photos`，JPEG/PNG/WebP ≤15MB）。後端用 OpenCV（[app/floor_plan_detect.py](app/floor_plan_detect.py)）找出告示牌、拉正透視，並框出候選房間；原圖與拉正圖存在 private bucket `floor-plan-photos`。
+2. 在拉正圖上修正框；點房間內部可自動抓那一間（`POST …/photos/{photo}/grab`）。
+3. 存檔（`PUT /api/admin/floor-plans/{id}`，整張覆蓋）；`DELETE` 刪除。教室代碼須存在於 rooms，且同一間只能在一張平面圖上。
+
+自動框選是草稿：以兩張實拍照片及其模擬變化（曝光、反光、模糊、斜拍）驗收，框出的約九成確實是房間，房間約找到六成；廁所（設備圖案切碎空間）與大空間常需手動補。斜拍照片拉正後長寬比可能略有誤差，請盡量正對告示牌、避開反光。偵測回歸測試在 [tests/test_floor_plan_detect.py](tests/test_floor_plan_detect.py)。
+
+既有資料庫套用 [平面圖編輯遷移](supabase/migrations/20261228000000_floor_plan_editor.sql)（新增照片欄位、寫入權限與 bucket）。也可用 owner 連線匯入 JSON（不加 `--apply` 只驗證）：
 
 ```powershell
-python -m scripts.import_floor_plans data/floor-plans.json --apply
+python -m scripts.import_floor_plans plans.json --apply
 ```
 
 ## 在本機管理資料庫

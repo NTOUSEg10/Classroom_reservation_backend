@@ -363,6 +363,8 @@ CREATE TABLE IF NOT EXISTS public.floor_plans (
   shapes jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(shapes) = 'array'),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- The squared-up photo a plan was traced on (floor-plan-photos bucket).
+ALTER TABLE public.floor_plans ADD COLUMN IF NOT EXISTS photo uuid;
 
 CREATE TABLE IF NOT EXISTS public.room_plan_shapes (
   room_code text PRIMARY KEY CHECK (room_code ~ '^[A-Z0-9][A-Z0-9._-]{0,39}$'),
@@ -389,6 +391,6 @@ CREATE POLICY backend_access ON public.floor_plans TO ntou_backend
 DROP POLICY IF EXISTS backend_access ON public.room_plan_shapes;
 CREATE POLICY backend_access ON public.room_plan_shapes TO ntou_backend
   USING (true) WITH CHECK (true);
--- Read only for the app; plans are loaded with scripts/import_floor_plans.py.
-GRANT SELECT ON public.floor_plans,public.room_plan_shapes TO ntou_backend;
+-- Admins edit plans in the web editor; scripts/import_floor_plans.py also loads them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.floor_plans,public.room_plan_shapes TO ntou_backend;
 COMMIT;
