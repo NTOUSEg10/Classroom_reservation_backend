@@ -195,6 +195,11 @@ async def import_rooms(connection, rooms: list[RoomRow]) -> None:
 
 
 async def apply_rooms(rooms: list[RoomRow]) -> None:
+    await apply_with_owner(lambda connection: import_rooms(connection, rooms))
+
+
+async def apply_with_owner(work) -> None:
+    """Run work(connection) over the owner connection in DATABASE_MIGRATION_URL."""
     url = os.environ.get("DATABASE_MIGRATION_URL", "")
     if not url:
         raise RoomImportError(
@@ -222,7 +227,7 @@ async def apply_rooms(rooms: list[RoomRow]) -> None:
             url, ssl=tls, timeout=10, command_timeout=30
         )
         try:
-            await import_rooms(connection, rooms)
+            await work(connection)
         finally:
             await connection.close()
     except RoomImportError:

@@ -607,6 +607,25 @@ def create_app(
             )
         }
 
+    @app.get("/api/floor-plans")
+    async def floor_plans():
+        # Public like the room list: vector plans plus each placed room's
+        # corners, built as JSON in one query (a few KB for all buildings).
+        async with app.state.pool.acquire() as conn:
+            items = await conn.fetchval(
+                """SELECT coalesce(json_agg(json_build_object(
+                  'id',p.id,'label',p.label,'building_codes',p.building_codes,
+                  'floor',p.floor,'view_box',p.view_box,'shapes',p.shapes,
+                  'rooms',coalesce((SELECT json_agg(json_build_object(
+                    'code',s.room_code,'points',s.points) ORDER BY s.room_code)
+                    FROM room_plan_shapes s WHERE s.floor_plan_id=p.id),'[]'))
+                  ORDER BY p.id),'[]')::text
+                FROM floor_plans p"""
+            )
+        return Response(
+            '{"items":' + items + "}", media_type="application/json"
+        )
+
     @app.get("/api/rooms/{room_id}/schedule")
     async def schedule(
         room_id: UUID, start: datetime, end: datetime, pending: bool = False

@@ -107,6 +107,12 @@ DISPATCH_SECRET 是自行產生的隨機共享密鑰：
 
 Storage room-maps 是 private bucket，僅接受 ≤2MB PNG/WebP；管理員 API 回短效 signed URL。無校方圖資時顯示同源 SVG 示意圖及持續可見的文字位置，2 秒失敗降級。示範位置需校方確認後更新 location_verified。
 
+樓層平面圖是向量資料（`GET /api/floor-plans`，公開唯讀），由牆上逃生圖照片描出，存在 [data/floor-plans.json](data/floor-plans.json)；教室用代碼對應位置，重建 rooms 表不影響。既有資料庫先套用 [平面圖遷移](supabase/migrations/20261225000000_floor_plans.sql)，再以 owner 連線匯入（不加 `--apply` 只驗證）：
+
+```powershell
+python -m scripts.import_floor_plans data/floor-plans.json --apply
+```
+
 ## 部署與維運
 
 前端獨立 npm ci／npm run build，再交付 build 產物。compose 的 FRONTEND_BUILD_DIR 可指定路徑，預設同層 `../frontend/build`；後端映像不包含前端原始碼、tests 或 secrets。
