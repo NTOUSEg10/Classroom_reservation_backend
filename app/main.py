@@ -76,6 +76,16 @@ from .notification_email import (
     queue_notification_email,
     queue_reservation_decision,
 )
+from .room_closures import (
+    ROOM_CLOSURE_LOCK,
+    ClosureCreate,
+    ClosureRelease,
+    ClosureWindow,
+    closure_history,
+    closure_impact,
+    closure_rooms,
+    ensure_room_open,
+)
 from .rules import (
     TAIPEI,
     ensure_eligible,
@@ -581,7 +591,8 @@ def create_app(
             rows = await conn.fetch(
                 """SELECT rooms.*,NOT EXISTS(SELECT 1 FROM reservations r WHERE r.room_id=rooms.id
                 AND r.status IN ('approved','checked_out') AND r.starts_at<$2 AND r.ends_at>$1)
-                AND NOT EXISTS(SELECT 1 FROM room_course_blocks(rooms.code,$1,$2)) AS available
+                AND NOT EXISTS(SELECT 1 FROM room_course_blocks(rooms.code,$1,$2))
+                AND NOT EXISTS(SELECT 1 FROM room_closure_blocks(rooms.id,$1,$2)) AS available
               FROM rooms WHERE active AND ($3::text IS NULL OR building=$3) AND capacity>=$4
               AND ($5::text[] IS NULL OR equipment @> $5) ORDER BY building,code""",
                 start,
@@ -627,9 +638,16 @@ def create_app(
                 start,
                 end,
             )
+            closures = await conn.fetch(
+                "SELECT * FROM room_closure_blocks($1,$2,$3) ORDER BY starts_at,id",
+                room_id,
+                start,
+                end,
+            )
         return {
             "items": [dict(r) for r in rows],
             "courses": [dict(c) for c in courses],
+            "closures": [dict(c) for c in closures],
         }
 
     @app.post("/api/reservations", status_code=201)
@@ -638,6 +656,10 @@ def create_app(
     ):
         now = clock()
         async with transaction(app.state.pool) as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock_shared($1::int8)",
+                ROOM_CLOSURE_LOCK,
+            )
             profile = await conn.fetchrow(
                 "SELECT * FROM profiles WHERE id=$1 FOR UPDATE",
                 user["profile"]["id"],
@@ -672,6 +694,9 @@ def create_app(
                 raise HTTPException(404, "教室不存在或暫停借用")
             if data.attendees > room["capacity"]:
                 raise HTTPException(422, "借用人數超過教室容量")
+            await ensure_room_open(
+                conn, data.room_id, data.starts_at, data.ends_at
+            )
             await ensure_course_free(
                 conn, room["code"], data.starts_at, data.ends_at
             )
@@ -896,6 +921,11 @@ def create_app(
             validate_transition("pending", "rejected", data.reject_reason)
         now = clock()
         async with transaction(app.state.pool) as conn:
+            if data.status in {"approved", "checked_out"}:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock_shared($1::int8)",
+                    ROOM_CLOSURE_LOCK,
+                )
             # Lock every reservation this review may change before locking
             # profiles or rooms, in the same order as batch review.
             review_ids = {reservation_id} | set(data.reject_ids or [])
@@ -1011,6 +1041,10 @@ def create_app(
     async def batch_approve(data: BatchSelection, user=Depends(current_admin)):
         approved_ids = []
         async with transaction(app.state.pool) as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock_shared($1::int8)",
+                ROOM_CLOSURE_LOCK,
+            )
             rows = await conn.fetch(
                 """SELECT * FROM reservations
                    WHERE id=ANY($1::uuid[]) AND status='pending'
@@ -1117,6 +1151,9 @@ def create_app(
     ):
         """Write one reservation's new status, audit it and tell its owner."""
         if status in {"approved", "checked_out"}:
+            await ensure_room_open(
+                conn, row["room_id"], row["starts_at"], row["ends_at"]
+            )
             await ensure_course_free(
                 conn, room_code, row["starts_at"], row["ends_at"]
             )
@@ -1497,6 +1534,160 @@ def create_app(
                 *(attach_map(row, request) for row in rows)
             )
         }
+
+    @app.get("/api/admin/room-closures")
+    async def list_room_closures(user=Depends(current_admin)):
+        async with app.state.pool.acquire() as conn:
+            return {"items": await closure_history(conn, clock())}
+
+    @app.post("/api/admin/room-closures/preview")
+    async def preview_room_closure(
+        data: ClosureWindow, user=Depends(current_admin)
+    ):
+        async with app.state.pool.acquire() as conn:
+            async with conn.transaction(
+                isolation="repeatable_read", readonly=True
+            ):
+                now = clock()
+                return {
+                    "rooms": await closure_rooms(conn, data, now),
+                    "reservations": await closure_impact(conn, data, now),
+                }
+
+    @app.post("/api/admin/room-closures", status_code=201)
+    async def create_room_closure(
+        data: ClosureCreate, user=Depends(current_admin)
+    ):
+        actor = user["profile"]
+        async with app.state.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout='5s'")
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1::int8)", ROOM_CLOSURE_LOCK
+            )
+            previous = await conn.fetchrow(
+                "SELECT * FROM room_closures WHERE id=$1", data.id
+            )
+            if previous:
+                room_ids = await conn.fetch(
+                    "SELECT room_id FROM room_closure_rooms WHERE closure_id=$1",
+                    data.id,
+                )
+                if (
+                    previous["created_by"] != actor["id"]
+                    or previous["starts_at"] != data.starts_at
+                    or previous["ends_at"] != data.ends_at
+                    or previous["reason"] != data.reason
+                    or set(previous["requested_cancel_ids"]) != data.cancel_ids
+                    or {row["room_id"] for row in room_ids} != data.room_ids
+                ):
+                    raise HTTPException(
+                        409, "同一筆停借請求的內容已變更，請重新預覽"
+                    )
+                cancelled_count = previous["cancelled_count"]
+            else:
+                now = clock()
+                # Lock reservations before the inserts acquire foreign-key locks
+                # on rooms and profiles also used by the single-review path.
+                candidates = await conn.fetch(
+                    """SELECT r.*, rooms.name AS room_name,rooms.code AS room_code,
+                              p.email AS owner_email
+                       FROM reservations r JOIN rooms ON rooms.id=r.room_id
+                       JOIN profiles p ON p.id=r.user_id
+                       WHERE r.id=ANY($1::uuid[]) AND r.room_id=ANY($2::uuid[])
+                         AND r.starts_at<$4 AND r.ends_at>$3 AND r.starts_at>$5
+                         AND r.status IN ('pending','approved')
+                       ORDER BY r.id FOR UPDATE OF r""",
+                    sorted(data.cancel_ids),
+                    sorted(data.room_ids),
+                    data.starts_at,
+                    data.ends_at,
+                    now,
+                )
+                now = clock()
+                await closure_rooms(conn, data, now)
+                await conn.execute(
+                    """INSERT INTO room_closures
+                         (id,starts_at,ends_at,reason,created_at,created_by,requested_cancel_ids)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7)""",
+                    data.id,
+                    data.starts_at,
+                    data.ends_at,
+                    data.reason,
+                    now,
+                    actor["id"],
+                    sorted(data.cancel_ids),
+                )
+                await conn.execute(
+                    """INSERT INTO room_closure_rooms(closure_id,room_id)
+                       SELECT $1,id FROM unnest($2::uuid[]) AS room(id)""",
+                    data.id,
+                    sorted(data.room_ids),
+                )
+                cancelled = [
+                    row for row in candidates if row["starts_at"] > now
+                ]
+                for row in cancelled:
+                    await apply_status(
+                        conn,
+                        row,
+                        row["room_name"],
+                        row["room_code"],
+                        row["owner_email"],
+                        "cancelled",
+                        data.reason,
+                        actor,
+                        now,
+                    )
+                cancelled_count = len(cancelled)
+                await conn.execute(
+                    "UPDATE room_closures SET cancelled_count=$2 WHERE id=$1",
+                    data.id,
+                    cancelled_count,
+                )
+                await audit(
+                    conn, actor["id"], f"room_closure_created:{data.id}", now
+                )
+        return {
+            "id": data.id,
+            "cancelled_count": cancelled_count,
+            "skipped_count": len(data.cancel_ids) - cancelled_count,
+        }
+
+    @app.post("/api/admin/room-closures/{closure_id}/release")
+    async def release_room_closure(
+        closure_id: UUID, data: ClosureRelease, user=Depends(current_admin)
+    ):
+        async with transaction(app.state.pool) as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1::int8)", ROOM_CLOSURE_LOCK
+            )
+            members = await conn.fetch(
+                "SELECT room_id FROM room_closure_rooms WHERE closure_id=$1",
+                closure_id,
+            )
+            if not members:
+                raise HTTPException(404, "找不到停借紀錄")
+            if not data.room_ids <= {row["room_id"] for row in members}:
+                raise HTTPException(422, "所選教室不在這筆停借紀錄內")
+            now = clock()
+            released = await conn.fetch(
+                """UPDATE room_closure_rooms AS m SET released_at=$3
+                   FROM room_closures c
+                   WHERE m.closure_id=$1 AND c.id=m.closure_id AND c.ends_at>$3
+                     AND m.room_id=ANY($2::uuid[]) AND m.released_at IS NULL
+                   RETURNING m.room_id""",
+                closure_id,
+                sorted(data.room_ids),
+                now,
+            )
+            if released:
+                await audit(
+                    conn,
+                    user["profile"]["id"],
+                    f"room_closure_released:{closure_id}:{len(released)}",
+                    now,
+                )
+        return {"released_count": len(released)}
 
     @app.post("/api/admin/rooms/course-schedule/sync")
     async def sync_course_schedule(
