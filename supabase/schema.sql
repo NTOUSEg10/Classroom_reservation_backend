@@ -42,7 +42,7 @@ CREATE TABLE public.rooms (
   name text NOT NULL,
   building text NOT NULL,
   floor integer NOT NULL,
-  capacity integer NOT NULL CHECK (capacity > 0),
+  capacity integer CHECK (capacity > 0), -- NULL: not provided by the school yet
   equipment text[] NOT NULL DEFAULT '{}',
   latitude double precision CHECK (latitude BETWEEN -90 AND 90),
   longitude double precision CHECK (longitude BETWEEN -180 AND 180),

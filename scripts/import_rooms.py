@@ -52,7 +52,7 @@ class RoomRow(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     building: str = Field(min_length=1, max_length=100)
     floor: int = Field(ge=-20, le=100)
-    capacity: int = Field(ge=1, le=1000)
+    capacity: int | None = Field(ge=1, le=1000)
     equipment: list[str] = Field(max_length=20)
     latitude: float | None = Field(ge=-90, le=90, allow_inf_nan=False)
     longitude: float | None = Field(ge=-180, le=180, allow_inf_nan=False)
@@ -88,6 +88,9 @@ def parse_row(values: dict[str, str], line: int) -> RoomRow:
     parsed: dict = dict(values)
     try:
         for key in ("floor", "capacity"):
+            if key == "capacity" and not values[key]:
+                parsed[key] = None  # not provided by the school yet
+                continue
             if not re.fullmatch(r"-?(0|[1-9][0-9]*)", values[key]):
                 raise ValueError
             parsed[key] = int(values[key])
