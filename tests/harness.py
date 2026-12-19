@@ -92,6 +92,10 @@ class FakeSupabase:
     tokens: dict[str, str] = field(default_factory=dict)
     requests: list[tuple[str, str]] = field(default_factory=list)
     verified_bearers: list[str] = field(default_factory=list)
+    # Storage objects uploaded through the fixture, by "bucket/path".
+    objects: dict[str, bytes] = field(default_factory=dict)
+    # Read timeout each Storage object request was sent with, by key.
+    object_timeouts: dict[str, float | None] = field(default_factory=dict)
     unavailable: bool = False
 
     def add_user(
@@ -196,7 +200,16 @@ class FakeSupabase:
                         "signedURL": "/storage/v1/object/sign/room-maps/fixture.png?token=test"
                     },
                 )
-            return httpx.Response(200, json={"Key": "room-maps/fixture.png"})
+            key = path.removeprefix("/storage/v1/object/")
+            self.object_timeouts[key] = request.extensions.get(
+                "timeout", {}
+            ).get("read")
+            if request.method == "GET":
+                if key not in self.objects:
+                    return httpx.Response(404, json={"error": "not_found"})
+                return httpx.Response(200, content=self.objects[key])
+            self.objects[key] = request.content
+            return httpx.Response(200, json={"Key": key})
         if path.startswith("/functions/v1/"):
             return httpx.Response(200, json={"ok": True, "accepted": 1})
         return httpx.Response(

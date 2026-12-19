@@ -57,8 +57,7 @@ async def test_admin_creates_room_that_borrowers_can_find(api, auth, admin, db):
     assert room["equipment"] == ["投影機", "白板"]
     assert room["active"] is True
     assert room["location_verified"] is False
-    assert room["has_map"] is False
-    assert room["map_url"] is None
+    assert not {"map_url", "map_path", "has_map"} & room.keys()
     assert room["outstanding_reservations"] == 0
     assert (
         await db.fetchval(
@@ -163,17 +162,12 @@ async def test_create_room_rejects_invalid_fields(api, auth, admin, changes):
     assert response.status_code == 422, response.text
 
 
-async def test_room_availability_keeps_existing_bookings_and_map(
+async def test_room_availability_keeps_existing_bookings(
     api, auth, borrower, admin, db
 ):
     admin_headers = auth.headers(admin)
     borrower_headers = auth.headers(borrower)
     endpoint = f"/api/admin/rooms/{ROOM_ID}/availability"
-    await db.execute(
-        "UPDATE rooms SET map_path=$2 WHERE id=$1",
-        ROOM_ID,
-        f"{ROOM_ID}/existing.png",
-    )
     booked = await api.post(
         "/api/reservations", headers=borrower_headers, json=booking_payload()
     )
@@ -213,8 +207,6 @@ async def test_room_availability_keeps_existing_bookings_and_map(
         item for item in listed.json()["items"] if item["id"] == str(ROOM_ID)
     ]
     assert room["active"] is False
-    assert room["has_map"] is True
-    assert room["map_url"].endswith("fixture.png?token=test")
     assert room["outstanding_reservations"] == 1
 
     public_rooms = await api.get("/api/rooms")

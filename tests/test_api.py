@@ -973,12 +973,6 @@ async def test_borrower_cannot_call_any_admin_mutation_even_with_metadata_role(
             method, route, headers=headers, json=payload
         )
         assert response.status_code == 403, (route, response.text)
-    image = await api.post(
-        f"/api/admin/rooms/{ROOM_ID}/map",
-        headers=headers,
-        files={"file": ("fixture.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-    )
-    assert image.status_code == 403
 
 
 async def test_owner_history_cancel_and_notifications_do_not_leak(
@@ -1473,33 +1467,27 @@ async def test_pool_release_restores_role_and_cleans_session_state(pool, db):
     assert state["listeners"] == state["locks"] == 0
 
 
-async def test_storage_upload_accepts_safe_image_and_rejects_active_or_oversized_content(
+async def test_room_map_upload_is_gone_and_rooms_carry_no_map_fields(
     api, db, auth, admin
 ):
-    route = f"/api/admin/rooms/{ROOM_ID}/map"
-    headers = auth.headers(admin)
-    for filename, content, mime in [
-        ("bad.svg", b'<svg onload="alert(1)"></svg>', "image/svg+xml"),
-        ("fake.png", b"not a png", "image/png"),
-        ("large.png", b"\x89PNG\r\n\x1a\n" + bytes(2097152), "image/png"),
-    ]:
-        assert (
-            await api.post(
-                route,
-                headers=headers,
-                files={"file": (filename, content, mime)},
-            )
-        ).status_code == 422
-    # Fixture validates transport/ownership; production image decoding remains the Storage MIME gate.
-    image = b"\x89PNG\r\n\x1a\nfixture-test"
+    # Rooms show the campus map / floor plans; per-room images were dropped.
+    await db.execute(
+        "UPDATE rooms SET map_path='old/map.png' WHERE id=$1", ROOM_ID
+    )
     uploaded = await api.post(
-        route, headers=headers, files={"file": ("room.png", image, "image/png")}
+        f"/api/admin/rooms/{ROOM_ID}/map",
+        headers=auth.headers(admin),
+        files={"file": ("room.png", b"\x89PNG\r\n\x1a\n", "image/png")},
     )
-    assert uploaded.status_code == 200, uploaded.text
-    assert uploaded.json()["map_url"].startswith(
-        "https://fixture.supabase.co/storage/v1/object/sign/"
-    )
-    assert await db.fetchval("SELECT map_path FROM rooms WHERE id=$1", ROOM_ID)
+    assert uploaded.status_code in {404, 405}
+    for route, headers in [
+        ("/api/rooms", {}),
+        ("/api/admin/rooms", auth.headers(admin)),
+    ]:
+        listed = await api.get(route, headers=headers)
+        assert listed.status_code == 200, listed.text
+        for room in listed.json()["items"]:
+            assert not {"map_url", "map_path", "has_map"} & room.keys()
 
 
 async def test_day_schedules_for_every_room_match_each_room_schedule(

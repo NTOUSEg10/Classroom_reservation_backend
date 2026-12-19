@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta, timezone
 from time import perf_counter
@@ -11,6 +12,7 @@ from fastapi import (
     Depends,
     FastAPI,
     HTTPException,
+    Path,
     Query,
     Request,
     Response,
@@ -31,6 +33,15 @@ from .auth import (
 )
 from .campus_units import DEPARTMENT_PROGRAMS, STAFF_PROGRAM
 from .config import Settings, database_ssl_context
+from . import floor_plan_detect
+from .floor_plans import (
+    PLAN_ID,
+    PLANS_JSON,
+    FloorPlan,
+    GrabPoint,
+    PlanBody,
+    save_plan,
+)
 from .course_schedule import (
     SYNC_LOCK,
     CourseScheduleSync,
@@ -259,13 +270,16 @@ def create_app(
         redoc_url=None,
     )
     app.state.settings, app.state.pool, app.state.clock = settings, pool, clock
-    app.state.map_cache = {}
+    # Squared-up photos being traced, for "click to grab a room".
+    app.state.plan_photos = OrderedDict()
+    app.state.plan_lines = OrderedDict()
+    app.state.detect_slots = asyncio.Semaphore(2)
     app.state.rate_cleanup_at = clock()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[settings.frontend_origin],
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -298,7 +312,9 @@ def create_app(
         else:
             response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Cache-Control"] = "no-store"
+        # Private by default; a public image (plan line art) sets its own.
+        if "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
         if settings.environment == "production":
             response.headers["Strict-Transport-Security"] = (
                 "max-age=31536000; includeSubDomains"
@@ -516,45 +532,32 @@ def create_app(
             "reason": reason,
         }
 
-    async def attach_map(room, request):
-        room = dict(room)
-        room["map_url"] = None
-        path = room.get("map_path")
-        if path:
-            cached = app.state.map_cache.get(path)
-            if cached and cached[0] > clock():
-                room["map_url"] = cached[1]
-            else:
-                with suppress(HTTPException):
-                    response = await supabase_request(
-                        request,
-                        "POST",
-                        f"/storage/v1/object/sign/room-maps/{path}",
-                        service=True,
-                        json={"expiresIn": 300},
-                    )
-                    if response.status_code == 200:
-                        signed = response_json(response).get(
-                            "signedURL"
-                        ) or response_json(response).get("signedUrl")
-                        if signed and signed.startswith("/object/sign/"):
-                            signed = (
-                                settings.supabase_url.rstrip("/")
-                                + "/storage/v1"
-                                + signed
-                            )
-                        elif signed and signed.startswith(
-                            "/storage/v1/object/sign/"
-                        ):
-                            signed = settings.supabase_url.rstrip("/") + signed
-                        if signed and signed.startswith(
-                            settings.supabase_url.rstrip("/") + "/storage/v1/"
-                        ):
-                            room["map_url"] = signed
-                            app.state.map_cache[path] = (
-                                clock() + timedelta(seconds=240),
-                                signed,
-                            )
+    async def signed_url(request, object_path, seconds=300):
+        """A short-lived link to a private Storage object, or None."""
+        base = settings.supabase_url.rstrip("/")
+        with suppress(HTTPException):
+            response = await supabase_request(
+                request,
+                "POST",
+                f"/storage/v1/object/sign/{object_path}",
+                service=True,
+                json={"expiresIn": seconds},
+            )
+            if response.status_code == 200:
+                body = response_json(response)
+                signed = body.get("signedURL") or body.get("signedUrl")
+                if signed and signed.startswith("/object/sign/"):
+                    signed = base + "/storage/v1" + signed
+                elif signed and signed.startswith("/storage/v1/object/sign/"):
+                    signed = base + signed
+                if signed and signed.startswith(base + "/storage/v1/"):
+                    return signed
+        return None
+
+    def room_out(row):
+        """A room as the API shows it: where it sits in Storage stays private."""
+        room = dict(row)
+        room.pop("map_path", None)
         return room
 
     @app.get("/api/rooms")
@@ -572,11 +575,7 @@ def create_app(
                 capacity,
                 equipment,
             )
-        return {
-            "items": await asyncio.gather(
-                *(attach_map(r, request) for r in rows)
-            )
-        }
+        return {"items": [room_out(r) for r in rows]}
 
     @app.get("/api/rooms/availability")
     async def availability(
@@ -602,27 +601,14 @@ def create_app(
                 capacity,
                 equipment,
             )
-        return {
-            "items": await asyncio.gather(
-                *(attach_map(r, request) for r in rows)
-            )
-        }
+        return {"items": [room_out(r) for r in rows]}
 
     @app.get("/api/floor-plans")
     async def floor_plans():
         # Public like the room list: vector plans plus each placed room's
         # corners, built as JSON in one query (a few KB for all buildings).
         async with app.state.pool.acquire() as conn:
-            items = await conn.fetchval(
-                """SELECT coalesce(json_agg(json_build_object(
-                  'id',p.id,'label',p.label,'building_codes',p.building_codes,
-                  'floor',p.floor,'view_box',p.view_box,'shapes',p.shapes,
-                  'rooms',coalesce((SELECT json_agg(json_build_object(
-                    'code',s.room_code,'points',s.points) ORDER BY s.room_code)
-                    FROM room_plan_shapes s WHERE s.floor_plan_id=p.id),'[]'))
-                  ORDER BY p.id),'[]')::text
-                FROM floor_plans p"""
-            )
+            items = await conn.fetchval(PLANS_JSON)
         return Response(
             '{"items":' + items + "}", media_type="application/json"
         )
@@ -1640,8 +1626,7 @@ def create_app(
     async def admin_rooms(request: Request, user=Depends(current_admin)):
         async with app.state.pool.acquire() as conn:
             rows = await conn.fetch(
-                """SELECT rooms.*,COALESCE(rooms.map_path<>'',false) AS has_map,
-                    COALESCE(bookings.total,0) AS outstanding_reservations
+                """SELECT rooms.*,COALESCE(bookings.total,0) AS outstanding_reservations
                 FROM rooms
                 LEFT JOIN (
                     SELECT room_id,count(*) AS total FROM reservations
@@ -1652,11 +1637,7 @@ def create_app(
                 ORDER BY rooms.building,rooms.code""",
                 clock(),
             )
-        return {
-            "items": await asyncio.gather(
-                *(attach_map(row, request) for row in rows)
-            )
-        }
+        return {"items": [room_out(row) for row in rows]}
 
     @app.get("/api/admin/room-closures")
     async def list_room_closures(user=Depends(current_admin)):
@@ -1858,7 +1839,7 @@ def create_app(
                 """INSERT INTO rooms(code,name,building,floor,capacity,equipment,location_text,active)
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8)
                 ON CONFLICT (code) DO NOTHING
-                RETURNING *,false AS has_map,0 AS outstanding_reservations""",
+                RETURNING *,0 AS outstanding_reservations""",
                 data.code,
                 data.name,
                 data.building,
@@ -1877,7 +1858,7 @@ def create_app(
                 clock(),
                 new_status="active" if data.active else "inactive",
             )
-        return await attach_map(room, request)
+        return room_out(room)
 
     @app.patch("/api/admin/rooms/{room_id}/availability")
     async def set_room_availability(
@@ -1907,53 +1888,287 @@ def create_app(
                 )
         return {"id": room_id, "active": data.active}
 
-    @app.post("/api/admin/rooms/{room_id}/map")
-    async def upload_map(
-        room_id: UUID,
-        file: UploadFile,
-        request: Request,
-        user=Depends(current_admin),
-    ):
-        content = await file.read(2097153)
-        await file.close()
-        is_png = file.content_type == "image/png" and content.startswith(
-            b"\x89PNG\r\n\x1a\n"
+    PHOTO_BUCKET = "floor-plan-photos"
+    PHOTO_LIMIT = 15 * 1024 * 1024
+    # Phone photos run to 15 MB: far past the 1.5 s meant for auth calls.
+    PHOTO_TIMEOUT = httpx.Timeout(60.0, connect=5.0)
+
+    async def plan_photo(request, photo: UUID):
+        """The squared-up photo, from memory or Storage."""
+        cache = app.state.plan_photos
+        if photo in cache:
+            cache.move_to_end(photo)
+            return cache[photo]
+        response = await supabase_request(
+            request,
+            "GET",
+            f"/storage/v1/object/{PHOTO_BUCKET}/{photo}/plan.jpg",
+            service=True,
+            timeout=PHOTO_TIMEOUT,
         )
-        is_webp = (
-            file.content_type == "image/webp"
-            and content.startswith(b"RIFF")
-            and content[8:12] == b"WEBP"
-        )
-        if len(content) > 2097152 or not (is_png or is_webp):
-            raise HTTPException(
-                422, "圖檔僅接受有效 PNG/WebP 且大小不得超過 2MB"
+        if response.status_code != 200:
+            raise HTTPException(404, "找不到這張平面圖照片")
+        try:
+            image = await asyncio.to_thread(
+                floor_plan_detect.decode, response.content
             )
-        async with app.state.pool.acquire() as conn:
-            if not await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM rooms WHERE id=$1)", room_id
-            ):
-                raise HTTPException(404, "找不到教室")
-        path = f"{room_id}/{uuid4()}.{'png' if is_png else 'webp'}"
+        except floor_plan_detect.PhotoError:
+            raise HTTPException(404, "找不到這張平面圖照片") from None
+        remember_photo(photo, image)
+        return image
+
+    async def store_photo_file(request, photo, name, body, mime):
         response = await supabase_request(
             request,
             "POST",
-            f"/storage/v1/object/room-maps/{path}",
+            f"/storage/v1/object/{PHOTO_BUCKET}/{photo}/{name}",
             service=True,
-            content=content,
-            headers={"Content-Type": file.content_type},
+            content=body,
+            headers={"Content-Type": f"image/{mime}", "x-upsert": "true"},
+            timeout=PHOTO_TIMEOUT,
         )
         if response.status_code not in {200, 201}:
-            raise HTTPException(503, "圖資上傳失敗，請稍後重試")
+            raise HTTPException(503, "照片上傳失敗，請稍後重試")
+
+    def remember_lines(photo, png):
+        cache = app.state.plan_lines
+        cache[photo] = png
+        while len(cache) > 16:
+            cache.popitem(last=False)
+
+    async def plan_lines(request, photo: UUID) -> bytes:
+        """The photo's line art; made and stored now for older uploads."""
+        cache = app.state.plan_lines
+        if photo in cache:
+            cache.move_to_end(photo)
+            return cache[photo]
+        response = await supabase_request(
+            request,
+            "GET",
+            f"/storage/v1/object/{PHOTO_BUCKET}/{photo}/lines.png",
+            service=True,
+            timeout=PHOTO_TIMEOUT,
+        )
+        if response.status_code == 200:
+            png = response.content
+        else:
+            image = await plan_photo(request, photo)
+            async with app.state.detect_slots:
+                png = await asyncio.to_thread(floor_plan_detect.line_art, image)
+            await store_photo_file(request, photo, "lines.png", png, "png")
+        remember_lines(photo, png)
+        return png
+
+    @app.get("/api/floor-plans/{plan_id}/lines.png")
+    async def floor_plan_lines(
+        request: Request,
+        plan_id: str = Path(pattern=PLAN_ID),
+        v: int | None = None,
+    ):
+        # Public like the plans: the drawing under the rooms, cut to the
+        # plan's view box. A versioned link (?v=, from /api/floor-plans)
+        # never changes; one for an older save is gone, since its rooms
+        # would no longer line up with this drawing.
+        async with app.state.pool.acquire() as conn:
+            plan = await conn.fetchrow(
+                """SELECT photo,view_box,
+                  floor(extract(epoch FROM updated_at)*1000)::bigint AS version
+                FROM floor_plans WHERE id=$1""",
+                plan_id,
+            )
+        if not plan or not plan["photo"]:
+            raise HTTPException(404, "這張平面圖沒有底圖")
+        if v is not None and v != plan["version"]:
+            raise HTTPException(404, "這張平面圖已更新，請重新整理")
+        art = await plan_lines(request, plan["photo"])
+        try:
+            png = await asyncio.to_thread(
+                floor_plan_detect.crop_png, art, list(plan["view_box"])
+            )
+        except floor_plan_detect.PhotoError:
+            raise HTTPException(404, "這張平面圖沒有底圖") from None
+        return Response(
+            png,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable"
+                if v is not None
+                else "public, max-age=300"
+            },
+        )
+
+    def remember_photo(photo, image):
+        cache = app.state.plan_photos
+        cache[photo] = image
+        while len(cache) > 8:
+            cache.popitem(last=False)
+
+    @app.post("/api/admin/floor-plans/photos")
+    async def upload_plan_photo(
+        file: UploadFile, request: Request, user=Depends(current_admin)
+    ):
+        content = await file.read(PHOTO_LIMIT + 1)
+        await file.close()
+        kind = floor_plan_detect.image_type(content)
+        if len(content) > PHOTO_LIMIT or kind is None:
+            raise HTTPException(
+                422, "照片僅接受 JPEG、PNG 或 WebP，且不得超過 15MB"
+            )
+        async with app.state.detect_slots:
+            try:
+                flat, sign_found, rooms, extent = await asyncio.to_thread(
+                    floor_plan_detect.prepare, content
+                )
+                plan_jpeg = await asyncio.to_thread(
+                    floor_plan_detect.encode_jpeg, flat
+                )
+                lines_png = await asyncio.to_thread(
+                    floor_plan_detect.line_art, flat
+                )
+            except floor_plan_detect.PhotoError as error:
+                raise HTTPException(422, str(error)) from None
+        photo = uuid4()
+        for name, body, mime in [
+            (f"original.{'jpg' if kind == 'jpeg' else kind}", content, kind),
+            ("plan.jpg", plan_jpeg, "jpeg"),
+            ("lines.png", lines_png, "png"),
+        ]:
+            await store_photo_file(request, photo, name, body, mime)
+        remember_photo(photo, flat)
+        remember_lines(photo, lines_png)
         async with transaction(app.state.pool) as conn:
-            room = await conn.fetchrow(
-                "UPDATE rooms SET map_path=$2 WHERE id=$1 RETURNING *",
-                room_id,
-                path,
-            )
             await audit(
-                conn, user["profile"]["id"], "room_map_uploaded", clock()
+                conn,
+                user["profile"]["id"],
+                "floor_plan_photo_uploaded",
+                clock(),
             )
-        return await attach_map(room, request)
+        height, width = flat.shape[:2]
+        return {
+            "photo": str(photo),
+            "url": await signed_url(
+                request, f"{PHOTO_BUCKET}/{photo}/plan.jpg", 3600
+            ),
+            "lines_url": await signed_url(
+                request, f"{PHOTO_BUCKET}/{photo}/lines.png", 3600
+            ),
+            "width": width,
+            "height": height,
+            "sign_found": sign_found,
+            "rooms": rooms,
+            # Suggested view box: the building, without legend or title.
+            "crop": extent,
+        }
+
+    @app.get("/api/admin/floor-plans/photos/{photo}")
+    async def plan_photo_url(
+        photo: UUID, request: Request, user=Depends(current_admin)
+    ):
+        url = await signed_url(
+            request, f"{PHOTO_BUCKET}/{photo}/plan.jpg", 3600
+        )
+        if not url:
+            raise HTTPException(404, "找不到這張平面圖照片")
+        await plan_lines(request, photo)  # older uploads: make it now
+        return {
+            "url": url,
+            "lines_url": await signed_url(
+                request, f"{PHOTO_BUCKET}/{photo}/lines.png", 3600
+            ),
+        }
+
+    @app.post("/api/admin/floor-plans/photos/{photo}/grab")
+    async def grab_room(
+        photo: UUID,
+        point: GrabPoint,
+        request: Request,
+        user=Depends(current_admin),
+    ):
+        image = await plan_photo(request, photo)
+        async with app.state.detect_slots:
+            points = await asyncio.to_thread(
+                floor_plan_detect.grab, image, point.x, point.y
+            )
+        if points is None:
+            raise HTTPException(422, "這裡找不到圍起來的房間，請手動畫框")
+        return {"points": points}
+
+    async def refuse_taken(conn, codes, plan_id):
+        taken = await conn.fetch(
+            """SELECT s.room_code,p.label FROM room_plan_shapes s
+            JOIN floor_plans p ON p.id=s.floor_plan_id
+            WHERE s.room_code=ANY($1) AND s.floor_plan_id<>$2
+            ORDER BY s.room_code""",
+            codes,
+            plan_id,
+        )
+        if taken:
+            raise HTTPException(
+                409,
+                "、".join(
+                    f"{r['room_code']} 已標在「{r['label']}」" for r in taken
+                )
+                + "，請先從那張平面圖移除",
+            )
+
+    @app.put("/api/admin/floor-plans/{plan_id}")
+    async def save_floor_plan(
+        body: PlanBody,
+        plan_id: str = Path(pattern=PLAN_ID),
+        user=Depends(current_admin),
+    ):
+        codes = [room.code for room in body.rooms]
+        try:
+            async with transaction(app.state.pool) as conn:
+                missing = await conn.fetch(
+                    """SELECT code FROM unnest($1::text[]) code
+                    WHERE NOT EXISTS(SELECT 1 FROM rooms WHERE rooms.code=code.code)
+                    ORDER BY code""",
+                    codes,
+                )
+                if missing:
+                    raise HTTPException(
+                        422,
+                        "找不到教室：" + "、".join(r["code"] for r in missing),
+                    )
+                await refuse_taken(conn, codes, plan_id)
+                # Without moving: a room another save placed after the check
+                # above is a unique violation, not taken over.
+                await save_plan(
+                    conn,
+                    FloorPlan.model_validate(
+                        {**body.model_dump(), "id": plan_id}
+                    ),
+                    move=False,
+                )
+                await audit(
+                    conn, user["profile"]["id"], "floor_plan_saved", clock()
+                )
+                items = await conn.fetchval(
+                    PLANS_JSON + " WHERE p.id=$1", plan_id
+                )
+        except asyncpg.UniqueViolationError:
+            # That other save committed first and keeps the room.
+            async with app.state.pool.acquire() as conn:
+                await refuse_taken(conn, codes, plan_id)
+            raise HTTPException(
+                409, "平面圖剛被其他人更新，請重新整理後再試"
+            ) from None
+        return Response(items[1:-1], media_type="application/json")
+
+    @app.delete("/api/admin/floor-plans/{plan_id}", status_code=204)
+    async def delete_floor_plan(
+        plan_id: str = Path(pattern=PLAN_ID), user=Depends(current_admin)
+    ):
+        async with transaction(app.state.pool) as conn:
+            if not await conn.fetchval(
+                "DELETE FROM floor_plans WHERE id=$1 RETURNING true", plan_id
+            ):
+                raise HTTPException(404, "找不到這張平面圖")
+            await audit(
+                conn, user["profile"]["id"], "floor_plan_deleted", clock()
+            )
+        return Response(status_code=204)
 
     return app
 

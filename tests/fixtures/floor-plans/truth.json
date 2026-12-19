@@ -1,0 +1,273 @@
+{
+  "note": "Hand-traced rooms on each photo, in photo pixels: x, y, w, h. 'enclosed' rooms a detector should find; 'open' shapes (corridors, stairs, lifts, entries) are neither required nor wrong.",
+  "photos": {
+    "eng2a-2f.jpg": [
+      {
+        "kind": "wc",
+        "label": "WC",
+        "box": [310, 630, 95, 135],
+        "enclosed": true
+      },
+      {
+        "kind": "space",
+        "label": "210B 機房",
+        "box": [405, 630, 190, 135],
+        "enclosed": true
+      },
+      {
+        "kind": "space",
+        "label": "研究中心",
+        "box": [595, 630, 90, 135],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "212B",
+        "box": [685, 630, 127, 135],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "212A",
+        "box": [812, 630, 128, 135],
+        "enclosed": true
+      },
+      {
+        "kind": "elev",
+        "label": "",
+        "box": [940, 630, 60, 135],
+        "enclosed": false
+      },
+      {
+        "kind": "corridor",
+        "label": "",
+        "box": [1000, 615, 95, 150],
+        "enclosed": false
+      },
+      {
+        "kind": "stair",
+        "label": "",
+        "box": [1095, 580, 90, 185],
+        "enclosed": false
+      },
+      {
+        "kind": "room",
+        "label": "214",
+        "box": [1185, 580, 260, 185],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "216",
+        "box": [1445, 580, 255, 185],
+        "enclosed": true
+      },
+      {
+        "kind": "wc",
+        "label": "WC",
+        "box": [1700, 630, 160, 135],
+        "enclosed": true
+      },
+      {
+        "kind": "corridor",
+        "label": "",
+        "box": [310, 765, 1550, 55],
+        "enclosed": false
+      },
+      {
+        "kind": "stair",
+        "label": "",
+        "box": [330, 820, 95, 275],
+        "enclosed": false
+      },
+      {
+        "kind": "room",
+        "label": "201",
+        "box": [425, 820, 175, 220],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "203",
+        "box": [600, 820, 190, 220],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "205",
+        "box": [790, 820, 155, 220],
+        "enclosed": true
+      },
+      {
+        "kind": "corridor",
+        "label": "",
+        "box": [945, 820, 240, 130],
+        "enclosed": false
+      },
+      {
+        "kind": "stair",
+        "label": "",
+        "box": [985, 950, 160, 215],
+        "enclosed": false
+      },
+      {
+        "kind": "room",
+        "label": "207",
+        "box": [1185, 820, 255, 190],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "209",
+        "box": [1440, 820, 250, 190],
+        "enclosed": true
+      },
+      {
+        "kind": "space",
+        "label": "",
+        "box": [1690, 820, 170, 125],
+        "enclosed": true
+      }
+    ],
+    "ecg-1f.jpg": [
+      {
+        "kind": "room",
+        "label": "A105",
+        "box": [270, 600, 170, 235],
+        "enclosed": true
+      },
+      {
+        "kind": "corridor",
+        "label": "",
+        "box": [440, 645, 85, 190],
+        "enclosed": false
+      },
+      {
+        "kind": "room",
+        "label": "A104",
+        "box": [525, 645, 220, 190],
+        "enclosed": true
+      },
+      {
+        "kind": "corridor",
+        "label": "",
+        "box": [150, 835, 640, 65],
+        "enclosed": false
+      },
+      {
+        "kind": "entry",
+        "label": "A102",
+        "box": [150, 840, 120, 55],
+        "enclosed": false
+      },
+      {
+        "kind": "room",
+        "label": "A106",
+        "box": [270, 900, 195, 230],
+        "enclosed": true
+      },
+      {
+        "kind": "space",
+        "label": "A110",
+        "box": [525, 900, 135, 50],
+        "enclosed": true
+      },
+      {
+        "kind": "wc",
+        "label": "WC",
+        "box": [525, 950, 135, 180],
+        "enclosed": true
+      },
+      {
+        "kind": "stair",
+        "label": "",
+        "box": [665, 960, 80, 160],
+        "enclosed": false
+      },
+      {
+        "kind": "elev",
+        "label": "",
+        "box": [745, 700, 45, 250],
+        "enclosed": false
+      },
+      {
+        "kind": "space",
+        "label": "A103 大廳",
+        "box": [790, 620, 565, 460],
+        "enclosed": true
+      },
+      {
+        "kind": "stair",
+        "label": "",
+        "box": [770, 1040, 135, 60],
+        "enclosed": false
+      },
+      {
+        "kind": "stair",
+        "label": "",
+        "box": [1240, 1040, 140, 60],
+        "enclosed": false
+      },
+      {
+        "kind": "entry",
+        "label": "A101",
+        "box": [905, 1080, 345, 115],
+        "enclosed": false
+      },
+      {
+        "kind": "elev",
+        "label": "",
+        "box": [1355, 700, 35, 250],
+        "enclosed": false
+      },
+      {
+        "kind": "room",
+        "label": "A107",
+        "box": [1390, 640, 225, 195],
+        "enclosed": true
+      },
+      {
+        "kind": "corridor",
+        "label": "",
+        "box": [1615, 640, 75, 195],
+        "enclosed": false
+      },
+      {
+        "kind": "room",
+        "label": "A108",
+        "box": [1690, 590, 235, 245],
+        "enclosed": true
+      },
+      {
+        "kind": "corridor",
+        "label": "",
+        "box": [1380, 835, 680, 65],
+        "enclosed": false
+      },
+      {
+        "kind": "entry",
+        "label": "A102",
+        "box": [1925, 840, 135, 55],
+        "enclosed": false
+      },
+      {
+        "kind": "stair",
+        "label": "",
+        "box": [1385, 960, 95, 160],
+        "enclosed": false
+      },
+      {
+        "kind": "wc",
+        "label": "WC",
+        "box": [1480, 950, 140, 180],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A109",
+        "box": [1690, 900, 230, 230],
+        "enclosed": true
+      }
+    ]
+  }
+}
