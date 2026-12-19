@@ -1966,13 +1966,20 @@ def create_app(
         v: int | None = None,
     ):
         # Public like the plans: the drawing under the rooms, cut to the
-        # plan's view box. A versioned link (?v=) never changes.
+        # plan's view box. A versioned link (?v=, from /api/floor-plans)
+        # never changes; one for an older save is gone, since its rooms
+        # would no longer line up with this drawing.
         async with app.state.pool.acquire() as conn:
             plan = await conn.fetchrow(
-                "SELECT photo,view_box FROM floor_plans WHERE id=$1", plan_id
+                """SELECT photo,view_box,
+                  floor(extract(epoch FROM updated_at)*1000)::bigint AS version
+                FROM floor_plans WHERE id=$1""",
+                plan_id,
             )
         if not plan or not plan["photo"]:
             raise HTTPException(404, "這張平面圖沒有底圖")
+        if v is not None and v != plan["version"]:
+            raise HTTPException(404, "這張平面圖已更新，請重新整理")
         art = await plan_lines(request, plan["photo"])
         try:
             png = await asyncio.to_thread(
@@ -2086,6 +2093,24 @@ def create_app(
             raise HTTPException(422, "這裡找不到圍起來的房間，請手動畫框")
         return {"points": points}
 
+    async def refuse_taken(conn, codes, plan_id):
+        taken = await conn.fetch(
+            """SELECT s.room_code,p.label FROM room_plan_shapes s
+            JOIN floor_plans p ON p.id=s.floor_plan_id
+            WHERE s.room_code=ANY($1) AND s.floor_plan_id<>$2
+            ORDER BY s.room_code""",
+            codes,
+            plan_id,
+        )
+        if taken:
+            raise HTTPException(
+                409,
+                "、".join(
+                    f"{r['room_code']} 已標在「{r['label']}」" for r in taken
+                )
+                + "，請先從那張平面圖移除",
+            )
+
     @app.put("/api/admin/floor-plans/{plan_id}")
     async def save_floor_plan(
         body: PlanBody,
@@ -2093,43 +2118,42 @@ def create_app(
         user=Depends(current_admin),
     ):
         codes = [room.code for room in body.rooms]
-        async with transaction(app.state.pool) as conn:
-            missing = await conn.fetch(
-                """SELECT code FROM unnest($1::text[]) code
-                WHERE NOT EXISTS(SELECT 1 FROM rooms WHERE rooms.code=code.code)
-                ORDER BY code""",
-                codes,
-            )
-            if missing:
-                raise HTTPException(
-                    422,
-                    "找不到教室：" + "、".join(r["code"] for r in missing),
+        try:
+            async with transaction(app.state.pool) as conn:
+                missing = await conn.fetch(
+                    """SELECT code FROM unnest($1::text[]) code
+                    WHERE NOT EXISTS(SELECT 1 FROM rooms WHERE rooms.code=code.code)
+                    ORDER BY code""",
+                    codes,
                 )
-            taken = await conn.fetch(
-                """SELECT s.room_code,p.label FROM room_plan_shapes s
-                JOIN floor_plans p ON p.id=s.floor_plan_id
-                WHERE s.room_code=ANY($1) AND s.floor_plan_id<>$2
-                ORDER BY s.room_code""",
-                codes,
-                plan_id,
-            )
-            if taken:
-                raise HTTPException(
-                    409,
-                    "、".join(
-                        f"{r['room_code']} 已標在「{r['label']}」"
-                        for r in taken
+                if missing:
+                    raise HTTPException(
+                        422,
+                        "找不到教室：" + "、".join(r["code"] for r in missing),
                     )
-                    + "，請先從那張平面圖移除",
+                await refuse_taken(conn, codes, plan_id)
+                # Without moving: a room another save placed after the check
+                # above is a unique violation, not taken over.
+                await save_plan(
+                    conn,
+                    FloorPlan.model_validate(
+                        {**body.model_dump(), "id": plan_id}
+                    ),
+                    move=False,
                 )
-            await save_plan(
-                conn,
-                FloorPlan.model_validate({**body.model_dump(), "id": plan_id}),
-            )
-            await audit(
-                conn, user["profile"]["id"], "floor_plan_saved", clock()
-            )
-            items = await conn.fetchval(PLANS_JSON + " WHERE p.id=$1", plan_id)
+                await audit(
+                    conn, user["profile"]["id"], "floor_plan_saved", clock()
+                )
+                items = await conn.fetchval(
+                    PLANS_JSON + " WHERE p.id=$1", plan_id
+                )
+        except asyncpg.UniqueViolationError:
+            # That other save committed first and keeps the room.
+            async with app.state.pool.acquire() as conn:
+                await refuse_taken(conn, codes, plan_id)
+            raise HTTPException(
+                409, "平面圖剛被其他人更新，請重新整理後再試"
+            ) from None
         return Response(items[1:-1], media_type="application/json")
 
     @app.delete("/api/admin/floor-plans/{plan_id}", status_code=204)

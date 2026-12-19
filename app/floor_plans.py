@@ -87,10 +87,12 @@ class GrabPoint(BaseModel):
     y: float = Field(ge=0, le=20000)
 
 
-async def save_plan(connection, plan: FloorPlan) -> None:
+async def save_plan(connection, plan: FloorPlan, *, move: bool = True) -> None:
     """Upsert one plan and replace its placed rooms (inside a transaction).
 
-    A room already on another plan moves here.
+    With move, a room already on another plan moves here (the import);
+    without it, such a room raises UniqueViolationError, so a room another
+    save put elsewhere in the meantime is never taken over silently.
     """
     await connection.execute(
         """INSERT INTO floor_plans(id,label,building_codes,floor,view_box,shapes,photo,updated_at)
@@ -114,9 +116,13 @@ async def save_plan(connection, plan: FloorPlan) -> None:
     )
     await connection.executemany(
         """INSERT INTO room_plan_shapes(room_code,floor_plan_id,points)
-        VALUES($1,$2,$3::jsonb)
-        ON CONFLICT (room_code) DO UPDATE SET
-          floor_plan_id=EXCLUDED.floor_plan_id,points=EXCLUDED.points""",
+        VALUES($1,$2,$3::jsonb)"""
+        + (
+            """ ON CONFLICT (room_code) DO UPDATE SET
+          floor_plan_id=EXCLUDED.floor_plan_id,points=EXCLUDED.points"""
+            if move
+            else ""
+        ),
         [(room.code, plan.id, json.dumps(room.points)) for room in plan.rooms],
     )
 

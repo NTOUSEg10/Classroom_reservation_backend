@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 import cv2
@@ -257,6 +258,90 @@ async def test_only_admins_save_or_delete_plans(api, db, auth, admin, borrower):
     assert (
         await api.delete(route, headers=auth.headers(admin))
     ).status_code == 404
+
+
+async def test_simultaneous_saves_cannot_take_a_room_from_another_plan(
+    api, db, auth, admin
+):
+    # Another admin is saving INS201 onto ins-3f: not yet committed, so this
+    # request's check cannot see it, and the room must not silently move.
+    await add_rooms(db, "INS201")
+    rival = db.transaction()
+    await rival.start()
+    try:
+        await db.execute(
+            """INSERT INTO floor_plans(id,label,building_codes,floor,view_box,shapes)
+            VALUES('ins-3f','資工系館 3F','{INS}',3,'{0,0,400,300}','[]')"""
+        )
+        await db.execute(
+            """INSERT INTO room_plan_shapes(room_code,floor_plan_id,points)
+            VALUES('INS201','ins-3f',$1::jsonb)""",
+            "[[0,0],[1,0],[1,1],[0,1]]",
+        )
+        request = asyncio.create_task(
+            api.put(
+                "/api/admin/floor-plans/ins-2f",
+                headers=auth.headers(admin),
+                json=plan(),
+            )
+        )
+        for _ in range(100):
+            if await db.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted"
+            ):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("the save never waited on the rival save")
+    except BaseException:
+        await rival.rollback()
+        raise
+    await rival.commit()
+
+    response = await request
+    assert response.status_code == 409, response.text
+    assert "INS201" in response.json()["detail"]
+    assert "資工系館 3F" in response.json()["detail"]
+    assert (
+        await db.fetchval(
+            "SELECT floor_plan_id FROM room_plan_shapes WHERE room_code='INS201'"
+        )
+        == "ins-3f"
+    )
+    assert not await db.fetchval(
+        "SELECT count(*) FROM floor_plans WHERE id='ins-2f'"
+    )
+
+
+async def test_an_old_line_art_link_is_not_served_as_the_new_one(
+    api, db, auth, admin
+):
+    await add_rooms(db, "INS201")
+    headers = auth.headers(admin)
+    photo = (await upload(api, auth, admin)).json()["photo"]
+    first = await api.put(
+        "/api/admin/floor-plans/ins-2f",
+        headers=headers,
+        json=plan(photo=photo, view_box=[0, 0, 400, 300]),
+    )
+    old_link = first.json()["lines"]
+    await db.execute(
+        "UPDATE floor_plans SET updated_at=updated_at-interval '1 minute'"
+    )
+    second = await api.put(
+        "/api/admin/floor-plans/ins-2f",
+        headers=headers,
+        json=plan(photo=photo, view_box=[100, 50, 200, 150]),
+    )
+    new_link = second.json()["lines"]
+    assert new_link != old_link
+
+    stale = await api.get(old_link)
+    assert stale.status_code == 404
+    assert "immutable" not in stale.headers.get("cache-control", "")
+    fresh = await api.get(new_link)
+    assert fresh.status_code == 200
+    assert "immutable" in fresh.headers["cache-control"]
 
 
 async def test_line_art_is_public_cut_to_the_view_box(api, db, auth, admin):
