@@ -43,9 +43,7 @@ async def test_only_admin_can_create_room(api, auth, borrower):
     ).status_code == 403
 
 
-async def test_admin_creates_room_that_borrowers_can_find(
-    api, auth, admin, db
-):
+async def test_admin_creates_room_that_borrowers_can_find(api, auth, admin, db):
     headers = auth.headers(admin)
     created = await api.post(
         "/api/admin/rooms", headers=headers, json=new_room()
