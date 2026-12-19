@@ -1500,3 +1500,65 @@ async def test_storage_upload_accepts_safe_image_and_rejects_active_or_oversized
         "https://fixture.supabase.co/storage/v1/object/sign/"
     )
     assert await db.fetchval("SELECT map_path FROM rooms WHERE id=$1", ROOM_ID)
+
+
+async def test_day_schedules_for_every_room_match_each_room_schedule(
+    api, db, auth, borrower, other_borrower, admin
+):
+    # The homepage draws a day bar per room: one request for all of them,
+    # not one per room (283 rooms made the page flood the API).
+    approved = await submit(api, auth, borrower)
+    assert (
+        await api.patch(
+            f"/api/reservations/{approved['id']}/status",
+            headers=auth.headers(admin),
+            json={"status": "approved"},
+        )
+    ).status_code == 200
+    await submit(
+        api,
+        auth,
+        other_borrower,
+        start="2026-10-13T14:00:00+08:00",
+        end="2026-10-13T15:00:00+08:00",
+    )
+    code = await db.fetchval("SELECT code FROM rooms WHERE id=$1", ROOM_ID)
+    await db.execute(
+        """INSERT INTO course_schedule_terms(term,first_day,last_day,synced_at)
+        VALUES('1151','2026-09-07','2026-12-25',now())"""
+    )
+    await db.execute(
+        """INSERT INTO course_schedule_slots VALUES
+        ('1151',$1,2,'08:10','09:00','B1234567','測試課程')""",
+        code,
+    )
+    hidden = await db.fetchval(
+        "SELECT id FROM rooms WHERE id<>$1 ORDER BY code LIMIT 1", ROOM_ID
+    )
+    await db.execute("UPDATE rooms SET active=false WHERE id=$1", hidden)
+    day = {
+        "start": "2026-10-13T08:00:00+08:00",
+        "end": "2026-10-13T22:00:00+08:00",
+    }
+    rooms = (await api.get("/api/rooms")).json()["items"]
+    for pending in ("false", "true"):
+        params = {**day, "pending": pending}
+        batch = await api.get("/api/rooms/schedules", params=params)
+        assert batch.status_code == 200, batch.text
+        items = batch.json()["items"]
+        assert set(items) == {room["id"] for room in rooms}
+        assert str(hidden) not in items
+        for room in rooms:
+            one = await api.get(
+                f"/api/rooms/{room['id']}/schedule", params=params
+            )
+            assert items[room["id"]] == one.json()
+    mine = items[str(ROOM_ID)]
+    assert {item["status"] for item in mine["items"]} == {"approved", "pending"}
+    assert [course["title"] for course in mine["courses"]] == ["測試課程"]
+    assert "user_id" not in batch.text and "purpose" not in batch.text
+
+    week = {**day, "end": "2026-10-15T08:00:00+08:00"}
+    assert (
+        await api.get("/api/rooms/schedules", params=week)
+    ).status_code == 422

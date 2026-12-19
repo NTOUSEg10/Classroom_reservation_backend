@@ -626,6 +626,52 @@ def create_app(
             '{"items":' + items + "}", media_type="application/json"
         )
 
+    @app.get("/api/rooms/schedules")
+    async def schedules(start: datetime, end: datetime, pending: bool = False):
+        # Every active room's /schedule for one day in three set queries:
+        # the homepage draws a day bar per room, and a request per room
+        # flooded the pool once the full classroom list was imported.
+        validate_interval(start, end, max_days=1)
+        async with app.state.pool.acquire() as conn:
+            ids = await conn.fetch("SELECT id FROM rooms WHERE active")
+            rows = await conn.fetch(
+                """SELECT r.room_id,r.id,r.starts_at,r.ends_at,r.status
+              FROM reservations r JOIN rooms ON rooms.id=r.room_id AND rooms.active
+              WHERE r.starts_at<$2 AND r.ends_at>$1
+              AND (r.status IN ('approved','checked_out') OR ($3 AND r.status='pending'))
+              ORDER BY r.starts_at""",
+                start,
+                end,
+                pending,
+            )
+            courses = await conn.fetch(
+                """SELECT rooms.id AS room_id,b.* FROM rooms
+              CROSS JOIN LATERAL room_course_blocks(rooms.code,$1,$2) b
+              WHERE rooms.active ORDER BY b.starts_at""",
+                start,
+                end,
+            )
+            closures = await conn.fetch(
+                """SELECT rooms.id AS room_id,b.* FROM rooms
+              CROSS JOIN LATERAL room_closure_blocks(rooms.id,$1,$2) b
+              WHERE rooms.active ORDER BY b.starts_at,b.id""",
+                start,
+                end,
+            )
+        items = {
+            str(row["id"]): {"items": [], "courses": [], "closures": []}
+            for row in ids
+        }
+        for key, found in (
+            ("items", rows),
+            ("courses", courses),
+            ("closures", closures),
+        ):
+            for row in found:
+                entry = dict(row)
+                items[str(entry.pop("room_id"))][key].append(entry)
+        return {"items": items}
+
     @app.get("/api/rooms/{room_id}/schedule")
     async def schedule(
         room_id: UUID, start: datetime, end: datetime, pending: bool = False
