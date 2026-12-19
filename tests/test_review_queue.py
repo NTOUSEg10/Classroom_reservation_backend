@@ -1,5 +1,5 @@
-"""The admins' review queue: urgent requests first, then first come, first
-served; every pending request lists the bookings it overlaps; approving can
+"""The admins' review queue: immediate requests first, then urgent ones,
+each first come, first served; every pending request lists the bookings it overlaps; approving can
 reject those in the same step. Also reading one booking and the grace time."""
 
 import asyncio
@@ -168,10 +168,11 @@ async def test_select_all_pending_keeps_filters_and_allows_reviewing_more_than_1
     )
 
 
-async def test_urgent_first_then_first_come_first_served(
+async def test_immediate_then_urgent_then_first_come_first_served(
     api, db, auth, borrower, other_borrower, admin, clock
 ):
     third = await add_profile(db, auth, index=3)
+    fourth = await add_profile(db, auth, index=4)
     # Clock: Monday 10:00 Taipei, so urgent means starting before Wednesday.
     later = await book(
         api,
@@ -190,18 +191,35 @@ async def test_urgent_first_then_first_come_first_served(
         start="2026-10-13T14:00:00+08:00",
         end="2026-10-13T16:00:00+08:00",
     )
+    # Asked last, but for now: it goes before every other.
+    immediate = await book(
+        api,
+        auth,
+        fourth,
+        clock,
+        mode="immediate",
+        start="2026-10-12T10:10:00+08:00",
+        end="2026-10-12T11:00:00+08:00",
+    )
     # urgent_late was asked before urgent_early_request: it comes first.
     items = (await pending_list(api, auth, admin))["items"]
     assert [item["id"] for item in items] == [
+        immediate,
         urgent_late,
         urgent_early_request,
         later,
     ]
-    assert [item["urgent"] for item in items] == [True, True, False]
+    assert [item["urgent"] for item in items] == [True, True, True, False]
+
+    # The admin tabs' dot asks only for waiting immediate requests.
+    only = await pending_list(api, auth, admin, mode="immediate", limit=1)
+    assert only["total"] == 1
+    assert [item["id"] for item in only["items"]] == [immediate]
 
     # Other lists keep newest first.
     everything = await api.get("/api/reservations", headers=auth.headers(admin))
     assert [item["id"] for item in everything.json()["items"]] == [
+        immediate,
         urgent_early_request,
         urgent_late,
         later,
