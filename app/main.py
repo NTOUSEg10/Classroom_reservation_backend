@@ -270,7 +270,6 @@ def create_app(
         redoc_url=None,
     )
     app.state.settings, app.state.pool, app.state.clock = settings, pool, clock
-    app.state.map_cache = {}
     # Squared-up photos being traced, for "click to grab a room".
     app.state.plan_photos = OrderedDict()
     app.state.plan_lines = OrderedDict()
@@ -555,22 +554,10 @@ def create_app(
                     return signed
         return None
 
-    async def attach_map(room, request):
-        room = dict(room)
-        room["map_url"] = None
-        path = room.get("map_path")
-        if path:
-            cached = app.state.map_cache.get(path)
-            if cached and cached[0] > clock():
-                room["map_url"] = cached[1]
-            else:
-                signed = await signed_url(request, f"room-maps/{path}")
-                if signed:
-                    room["map_url"] = signed
-                    app.state.map_cache[path] = (
-                        clock() + timedelta(seconds=240),
-                        signed,
-                    )
+    def room_out(row):
+        """A room as the API shows it: where it sits in Storage stays private."""
+        room = dict(row)
+        room.pop("map_path", None)
         return room
 
     @app.get("/api/rooms")
@@ -588,11 +575,7 @@ def create_app(
                 capacity,
                 equipment,
             )
-        return {
-            "items": await asyncio.gather(
-                *(attach_map(r, request) for r in rows)
-            )
-        }
+        return {"items": [room_out(r) for r in rows]}
 
     @app.get("/api/rooms/availability")
     async def availability(
@@ -618,11 +601,7 @@ def create_app(
                 capacity,
                 equipment,
             )
-        return {
-            "items": await asyncio.gather(
-                *(attach_map(r, request) for r in rows)
-            )
-        }
+        return {"items": [room_out(r) for r in rows]}
 
     @app.get("/api/floor-plans")
     async def floor_plans():
@@ -1647,8 +1626,7 @@ def create_app(
     async def admin_rooms(request: Request, user=Depends(current_admin)):
         async with app.state.pool.acquire() as conn:
             rows = await conn.fetch(
-                """SELECT rooms.*,COALESCE(rooms.map_path<>'',false) AS has_map,
-                    COALESCE(bookings.total,0) AS outstanding_reservations
+                """SELECT rooms.*,COALESCE(bookings.total,0) AS outstanding_reservations
                 FROM rooms
                 LEFT JOIN (
                     SELECT room_id,count(*) AS total FROM reservations
@@ -1659,11 +1637,7 @@ def create_app(
                 ORDER BY rooms.building,rooms.code""",
                 clock(),
             )
-        return {
-            "items": await asyncio.gather(
-                *(attach_map(row, request) for row in rows)
-            )
-        }
+        return {"items": [room_out(row) for row in rows]}
 
     @app.get("/api/admin/room-closures")
     async def list_room_closures(user=Depends(current_admin)):
@@ -1865,7 +1839,7 @@ def create_app(
                 """INSERT INTO rooms(code,name,building,floor,capacity,equipment,location_text,active)
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8)
                 ON CONFLICT (code) DO NOTHING
-                RETURNING *,false AS has_map,0 AS outstanding_reservations""",
+                RETURNING *,0 AS outstanding_reservations""",
                 data.code,
                 data.name,
                 data.building,
@@ -1884,7 +1858,7 @@ def create_app(
                 clock(),
                 new_status="active" if data.active else "inactive",
             )
-        return await attach_map(room, request)
+        return room_out(room)
 
     @app.patch("/api/admin/rooms/{room_id}/availability")
     async def set_room_availability(
@@ -1913,54 +1887,6 @@ def create_app(
                     new_status="active" if data.active else "inactive",
                 )
         return {"id": room_id, "active": data.active}
-
-    @app.post("/api/admin/rooms/{room_id}/map")
-    async def upload_map(
-        room_id: UUID,
-        file: UploadFile,
-        request: Request,
-        user=Depends(current_admin),
-    ):
-        content = await file.read(2097153)
-        await file.close()
-        is_png = file.content_type == "image/png" and content.startswith(
-            b"\x89PNG\r\n\x1a\n"
-        )
-        is_webp = (
-            file.content_type == "image/webp"
-            and content.startswith(b"RIFF")
-            and content[8:12] == b"WEBP"
-        )
-        if len(content) > 2097152 or not (is_png or is_webp):
-            raise HTTPException(
-                422, "圖檔僅接受有效 PNG/WebP 且大小不得超過 2MB"
-            )
-        async with app.state.pool.acquire() as conn:
-            if not await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM rooms WHERE id=$1)", room_id
-            ):
-                raise HTTPException(404, "找不到教室")
-        path = f"{room_id}/{uuid4()}.{'png' if is_png else 'webp'}"
-        response = await supabase_request(
-            request,
-            "POST",
-            f"/storage/v1/object/room-maps/{path}",
-            service=True,
-            content=content,
-            headers={"Content-Type": file.content_type},
-        )
-        if response.status_code not in {200, 201}:
-            raise HTTPException(503, "圖資上傳失敗，請稍後重試")
-        async with transaction(app.state.pool) as conn:
-            room = await conn.fetchrow(
-                "UPDATE rooms SET map_path=$2 WHERE id=$1 RETURNING *",
-                room_id,
-                path,
-            )
-            await audit(
-                conn, user["profile"]["id"], "room_map_uploaded", clock()
-            )
-        return await attach_map(room, request)
 
     PHOTO_BUCKET = "floor-plan-photos"
     PHOTO_LIMIT = 15 * 1024 * 1024

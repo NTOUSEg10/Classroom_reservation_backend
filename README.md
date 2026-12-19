@@ -105,7 +105,7 @@ DISPATCH_SECRET 是自行產生的隨機共享密鑰：
 
 輸出同時填入後端 `.env` 與 Edge Function 同名 Secret。開發環境且 PUSH_DISPATCH_ENABLED=false 可留空；正式設定必須完整。worker outbox 保證持久、失敗重試及 lease 恢復；provider／裝置三秒延遲须真實驗收。
 
-Storage room-maps 是 private bucket，僅接受 ≤2MB PNG/WebP；管理員 API 回短效 signed URL。無校方圖資時顯示同源 SVG 示意圖及持續可見的文字位置，2 秒失敗降級。示範位置需校方確認後更新 location_verified。
+教室頁的位置圖用校園地圖與樓層平面圖，不再個別上傳教室圖資（舊的 `rooms.map_path` 欄位與 room-maps bucket 保留未用）。示範位置需校方確認後更新 location_verified。
 
 樓層平面圖是向量資料（`GET /api/floor-plans`，公開唯讀），教室用代碼對應位置，重建 rooms 表不影響。管理員在前端「平面圖」頁建立：
 
