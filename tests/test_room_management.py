@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from tests.harness import ROOM_ID, booking_payload
@@ -75,6 +77,51 @@ async def test_admin_creates_room_that_borrowers_can_find(api, auth, admin, db):
     )
     assert duplicate.status_code == 409
     assert duplicate.json()["detail"] == "教室代碼已存在"
+
+
+async def test_simultaneous_create_with_same_code_is_409(api, auth, admin, db):
+    # Another admin's insert of INS205 is in flight: not yet committed, so
+    # this request's pre-check cannot see it and the unique index decides.
+    rival = db.transaction()
+    await rival.start()
+    try:
+        await db.execute(
+            """INSERT INTO rooms(code,name,building,floor,location_text)
+            VALUES('INS205','資工系館 205','資工系館',2,'資工系館二樓')"""
+        )
+        request = asyncio.create_task(
+            api.post(
+                "/api/admin/rooms",
+                headers=auth.headers(admin),
+                json=new_room(code="ins205"),
+            )
+        )
+        # Wait until that insert is blocked on the rival's row.
+        for _ in range(100):
+            if await db.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted"
+            ):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("the request never waited on the rival insert")
+    except BaseException:
+        await rival.rollback()
+        raise
+    await rival.commit()
+
+    response = await request
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "教室代碼已存在"
+    assert (
+        await db.fetchval("SELECT count(*) FROM rooms WHERE code='INS205'") == 1
+    )
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM audit_logs WHERE action LIKE 'room_created:%'"
+        )
+        == 0
+    )
 
 
 async def test_room_created_paused_stays_hidden(api, auth, admin):
