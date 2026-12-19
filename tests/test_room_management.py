@@ -19,6 +19,105 @@ async def test_only_admin_can_list_and_change_room_availability(
     ).status_code == 403
 
 
+def new_room(**changes):
+    return {
+        "code": "ins203",
+        "name": "資工系館 203",
+        "building": "資工系館",
+        "floor": 2,
+        "capacity": None,
+        "equipment": ["投影機", " 白板 "],
+        "location_text": "資工系館二樓，電梯出來右轉。",
+        **changes,
+    }
+
+
+async def test_only_admin_can_create_room(api, auth, borrower):
+    assert (
+        await api.post("/api/admin/rooms", json=new_room())
+    ).status_code == 401
+    assert (
+        await api.post(
+            "/api/admin/rooms", headers=auth.headers(borrower), json=new_room()
+        )
+    ).status_code == 403
+
+
+async def test_admin_creates_room_that_borrowers_can_find(
+    api, auth, admin, db
+):
+    headers = auth.headers(admin)
+    created = await api.post(
+        "/api/admin/rooms", headers=headers, json=new_room()
+    )
+    assert created.status_code == 201, created.text
+    room = created.json()
+    assert room["code"] == "INS203"
+    assert room["capacity"] is None
+    assert room["equipment"] == ["投影機", "白板"]
+    assert room["active"] is True
+    assert room["location_verified"] is False
+    assert room["has_map"] is False
+    assert room["map_url"] is None
+    assert room["outstanding_reservations"] == 0
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM audit_logs WHERE action=$1",
+            f"room_created:{room['id']}",
+        )
+        == 1
+    )
+    listed = await api.get("/api/admin/rooms", headers=headers)
+    assert room["id"] in {item["id"] for item in listed.json()["items"]}
+    public_rooms = await api.get("/api/rooms")
+    assert room["id"] in {item["id"] for item in public_rooms.json()["items"]}
+
+    duplicate = await api.post(
+        "/api/admin/rooms", headers=headers, json=new_room(code="Ins203")
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"] == "教室代碼已存在"
+
+
+async def test_room_created_paused_stays_hidden(api, auth, admin):
+    created = await api.post(
+        "/api/admin/rooms",
+        headers=auth.headers(admin),
+        json=new_room(code="INS204", capacity=40, active=False),
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["capacity"] == 40
+    public_rooms = await api.get("/api/rooms")
+    assert created.json()["id"] not in {
+        item["id"] for item in public_rooms.json()["items"]
+    }
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"code": "-bad"},
+        {"name": " "},
+        {"building": ""},
+        {"floor": 101},
+        {"floor": "2"},
+        {"capacity": 0},
+        {"capacity": 1001},
+        {"equipment": ["投影機", "投影機"]},
+        {"equipment": [""]},
+        {"location_text": ""},
+        {"latitude": 25.15},
+    ],
+)
+async def test_create_room_rejects_invalid_fields(api, auth, admin, changes):
+    response = await api.post(
+        "/api/admin/rooms",
+        headers=auth.headers(admin),
+        json=new_room(**changes),
+    )
+    assert response.status_code == 422, response.text
+
+
 async def test_room_availability_keeps_existing_bookings_and_map(
     api, auth, borrower, admin, db
 ):
