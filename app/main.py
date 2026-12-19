@@ -1273,7 +1273,14 @@ def create_app(
             now,
             row["id"],
         )
-        if status in {"approved", "rejected"}:
+        # A borrower's own cancel needs no mail; an admin's (one booking or a
+        # room closure) does, as they may not open the site before coming.
+        cancelled_for_them = (
+            status == "cancelled"
+            and actor["role"] == "admin"
+            and actor["id"] != row["user_id"]
+        )
+        if status in {"approved", "rejected"} or cancelled_for_them:
             await queue_reservation_decision(
                 conn,
                 settings,
@@ -1284,6 +1291,7 @@ def create_app(
                 starts_at=row["starts_at"],
                 ends_at=row["ends_at"],
                 status=status,
+                reason=reason,
             )
 
     @app.get("/api/admin/users")
@@ -1378,6 +1386,19 @@ def create_app(
                     subject="海大教室借用｜借用資格已停權",
                     message=(
                         "管理員已暫停您的教室借用資格。如有疑問，請洽平台管理員。\n"
+                        f"查看通知中心：{notifications_url}"
+                    ),
+                )
+            if not data.suspended and profile["suspended"]:
+                await queue_notification_email(
+                    conn,
+                    settings,
+                    now,
+                    recipient=profile["email"],
+                    event_key=f"account-restored/{user_id}/{uuid4()}",
+                    subject="海大教室借用｜借用資格已恢復",
+                    message=(
+                        "管理員已恢復您的教室借用資格，現在可以再次申請借用教室。\n"
                         f"查看通知中心：{notifications_url}"
                     ),
                 )

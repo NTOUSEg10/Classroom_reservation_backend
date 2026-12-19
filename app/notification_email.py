@@ -19,8 +19,15 @@ async def queue_reservation_decision(
     starts_at: datetime,
     ends_at: datetime,
     status: str,
+    reason: str | None = None,
 ) -> None:
-    decision = {"approved": "已核准", "rejected": "已拒絕"}[status]
+    """An admin's decision on a booking: approved, rejected or cancelled
+    (by an admin or a room closure). The reason is given for a cancel."""
+    decision = {
+        "approved": "已核准",
+        "rejected": "已拒絕",
+        "cancelled": "已取消",
+    }[status]
     start = starts_at.astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
     end = ends_at.astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
     details_url = settings.frontend_origin.rstrip("/") + "/reservations"
@@ -34,8 +41,9 @@ async def queue_reservation_decision(
         message=(
             f"教室：{room_name}\n"
             f"借用時段：{start} 至 {end}（台灣時間）\n"
-            f"審核結果：{decision}\n"
-            f"查看借用紀錄：{details_url}"
+            f"{'處理結果' if status == 'cancelled' else '審核結果'}：{decision}\n"
+            + (f"原因：{reason}\n" if status == "cancelled" and reason else "")
+            + f"查看借用紀錄：{details_url}"
         ),
     )
 
