@@ -1604,7 +1604,7 @@ def create_app(
                     now,
                 )
                 now = clock()
-                await closure_rooms(conn, data, now)
+                await closure_rooms(conn, data, now, lock_rooms=True)
                 await conn.execute(
                     """INSERT INTO room_closures
                          (id,starts_at,ends_at,reason,created_at,created_by,requested_cancel_ids)
@@ -1623,6 +1623,8 @@ def create_app(
                     data.id,
                     sorted(data.room_ids),
                 )
+                # Waiting for reservation row locks may have moved the clock
+                # past a booking's start since the SQL query began.
                 cancelled = [
                     row for row in candidates if row["starts_at"] > now
                 ]

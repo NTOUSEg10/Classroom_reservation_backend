@@ -33,16 +33,22 @@ class ClosureRelease(Input):
     room_ids: set[UUID] = Field(min_length=1)
 
 
-async def closure_rooms(conn, data: ClosureWindow, now: datetime):
+async def closure_rooms(
+    conn, data: ClosureWindow, now: datetime, *, lock_rooms: bool = False
+):
     if data.ends_at <= now:
         raise HTTPException(422, "停借結束時間須晚於目前時間")
+    lock = " FOR SHARE" if lock_rooms else ""
     rooms = await conn.fetch(
         """SELECT id,name,code,building,active FROM rooms
-           WHERE id=ANY($1::uuid[]) ORDER BY building,code""",
+           WHERE id=ANY($1::uuid[]) ORDER BY building,code"""
+        + lock,
         sorted(data.room_ids),
     )
     if len(rooms) != len(data.room_ids):
         raise HTTPException(404, "部分教室已不存在，請重新選擇")
+    if any(not room["active"] for room in rooms):
+        raise HTTPException(409, "部分教室已手動停借，請重新選擇")
     return [dict(room) for room in rooms]
 
 

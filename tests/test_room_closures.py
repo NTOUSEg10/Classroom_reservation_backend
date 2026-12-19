@@ -232,3 +232,24 @@ async def test_closure_waits_for_reservation_before_locking_its_room(
             response = await closing
     assert response.status_code == 201, response.text
     assert response.json()["cancelled_count"] == 1
+
+
+async def test_disabled_rooms_require_reselecting_before_creating_a_closure(
+    api, db, auth, admin
+):
+    headers = auth.headers(admin)
+    payload = draft([ROOM_ID])
+    window = {key: value for key, value in payload.items() if key != "id"}
+    preview = await api.post(
+        CLOSURES + "/preview", headers=headers, json=window
+    )
+    assert preview.status_code == 200, preview.text
+
+    await db.execute("UPDATE rooms SET active=false WHERE id=$1", ROOM_ID)
+    create = await api.post(CLOSURES, headers=headers, json=payload)
+    assert create.status_code == 409, create.text
+    preview = await api.post(
+        CLOSURES + "/preview", headers=headers, json=window
+    )
+    assert preview.status_code == 409, preview.text
+    assert (await db.fetchval("SELECT count(*) FROM room_closures")) == 0
