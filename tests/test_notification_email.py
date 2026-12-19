@@ -114,6 +114,9 @@ async def test_review_sends_one_email_to_applicant(
     assert mail["to"] == [borrower["email"]]
     assert mail["from"] == email_settings.resend_from_email
     assert label in mail["subject"] and booking["room_name"] in mail["text"]
+    # The HTML twin carries the site's look and the same facts.
+    assert "海大教室借用" in mail["html"] and "#1f3460" in mail["html"]
+    assert booking["room_name"] in mail["html"]
     assert (
         "2026/10/13 10:00" in mail["text"] and "/reservations" in mail["text"]
     )

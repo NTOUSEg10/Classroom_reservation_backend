@@ -81,7 +81,7 @@ SQL 排他約束、row locks、RLS／grants 與 API 用真實 PostgreSQL 驗證�
 
 在既有資料庫啟用新版寄信功能前，請先套用 [Email 寄信佇列遷移](supabase/migrations/20261217000000_email_outbox.sql)。新建資料庫的 `schema.sql` 已包含這張表。
 
-後端設定 `RESEND_API_KEY` 與 `RESEND_FROM_EMAIL` 後，核准、拒絕、管理員取消借用（含時段停借造成的取消）、逾期未審核自動取消、記點、手動停權與恢復借用資格會將郵件和業務資料存入同一筆交易。借用人自己取消不寄信。啟用 `ENABLE_NOTIFICATION_WORKER=true` 會在背景寄送，即使關閉裝置推播也可寄信。寄件工作會保留在資料庫，服務重新啟動後可繼續處理。
+後端設定 `RESEND_API_KEY` 與 `RESEND_FROM_EMAIL` 後，核准、拒絕、管理員取消借用（含時段停借造成的取消）、逾期未審核自動取消、記點、手動停權與恢復借用資格會將郵件和業務資料存入同一筆交易。借用人自己取消不寄信。信件以網站配色的 HTML 寄出（版面在 `app/notification_email.py`），同時附上相同內容的純文字版，供不顯示 HTML 的信箱使用。啟用 `ENABLE_NOTIFICATION_WORKER=true` 會在背景寄送，即使關閉裝置推播也可寄信。寄件工作會保留在資料庫，服務重新啟動後可繼續處理。
 
 連線中斷、服務暫時失敗或限流時，寄信間隔從 30 秒起逐次加倍至一小時，並遵守較長的 `Retry-After` 秒數。補寄會沿用相同內容與事件識別碼。Resend 接受後即停止。永久錯誤或自首次嘗試起已滿 23 小時 59 分鐘的事件會停止自動寄送，避免在 [Resend 的 24 小時去重期限](https://resend.com/docs/dashboard/emails/idempotency-keys)外重複寄信。維運者可查詢 `email_outbox` 裡 `next_attempt_at IS NULL AND accepted_at IS NULL` 的紀錄與 `last_error`。先前版本漏寄的信不會回填。
 
