@@ -64,6 +64,7 @@ from .models import (
     ReviewCheck,
     Role,
     RoomAvailabilityChange,
+    RoomCreate,
     Status,
     StatusChange,
     UserChange,
@@ -1793,6 +1794,44 @@ def create_app(
                 await conn.execute(
                     "SELECT pg_advisory_unlock($1::int8)", SYNC_LOCK
                 )
+
+    @app.post("/api/admin/rooms", status_code=201)
+    async def create_room(
+        data: RoomCreate, request: Request, user=Depends(current_admin)
+    ):
+        async with transaction(app.state.pool) as conn:
+            # Codes are unique regardless of case. The unique index is the
+            # backstop: when two admins add the same code at once, both pass
+            # this check and the second insert conflicts, which DO NOTHING
+            # turns into no row, so it gets the same 409 as a plain duplicate.
+            if await conn.fetchval(
+                "SELECT 1 FROM rooms WHERE upper(code)=$1", data.code
+            ):
+                raise HTTPException(409, "教室代碼已存在")
+            room = await conn.fetchrow(
+                """INSERT INTO rooms(code,name,building,floor,capacity,equipment,location_text,active)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+                ON CONFLICT (code) DO NOTHING
+                RETURNING *,false AS has_map,0 AS outstanding_reservations""",
+                data.code,
+                data.name,
+                data.building,
+                data.floor,
+                data.capacity,
+                data.equipment,
+                data.location_text,
+                data.active,
+            )
+            if room is None:
+                raise HTTPException(409, "教室代碼已存在")
+            await audit(
+                conn,
+                user["profile"]["id"],
+                f"room_created:{room['id']}",
+                clock(),
+                new_status="active" if data.active else "inactive",
+            )
+        return await attach_map(room, request)
 
     @app.patch("/api/admin/rooms/{room_id}/availability")
     async def set_room_availability(

@@ -184,6 +184,8 @@ GRANT UPDATE (name,phone,department,study_program,study_year,class_name,verified
   ON public.profiles TO ntou_backend;
 GRANT UPDATE ON public.reservations,public.violations,public.notifications TO ntou_backend;
 GRANT UPDATE(map_path,active) ON public.rooms TO ntou_backend;
+GRANT INSERT(code,name,building,floor,capacity,equipment,location_text,active)
+  ON public.rooms TO ntou_backend;
 GRANT DELETE ON public.push_subscriptions TO ntou_backend;
 GRANT USAGE,SELECT ON SEQUENCE public.audit_logs_id_seq TO ntou_backend;
 GRANT SELECT,INSERT,UPDATE,DELETE ON public.auth_rate_limits TO ntou_backend;
