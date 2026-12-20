@@ -1531,6 +1531,21 @@ async def test_day_schedules_for_every_room_match_each_room_schedule(
         ('1151',$1,2,'08:10','09:00','B1234567','測試課程')""",
         code,
     )
+    # Two requests starting together, written in the opposite order to
+    # their ids: both answers must put them in the same order.
+    for request_id, who in [
+        ("ffffffff-ffff-4fff-bfff-ffffffffffff", borrower),
+        ("00000000-0000-4000-8000-000000000001", other_borrower),
+    ]:
+        await db.execute(
+            """INSERT INTO reservations(id,user_id,room_id,starts_at,ends_at,
+            purpose,attendees,mode,request_id)
+            VALUES($1,$2,$3,'2026-10-13T16:00:00+08:00',
+            '2026-10-13T17:00:00+08:00','同時開始',5,'scheduled',$1)""",
+            UUID(request_id),
+            UUID(who["id"]),
+            ROOM_ID,
+        )
     closure = uuid4()
     await db.execute(
         """INSERT INTO room_closures(id,starts_at,ends_at,reason,created_at,created_by)

@@ -652,14 +652,14 @@ def create_app(
                 """SELECT id,starts_at,ends_at,status FROM reservations
               WHERE room_id=$1 AND starts_at<$3 AND ends_at>$2
               AND (status IN ('approved','checked_out') OR ($4 AND status='pending'))
-              ORDER BY starts_at""",
+              ORDER BY starts_at,id""",
                 room_id,
                 start,
                 end,
                 pending,
             )
             courses = await conn.fetch(
-                "SELECT * FROM room_course_blocks($1,$2,$3) ORDER BY starts_at",
+                "SELECT * FROM room_course_blocks($1,$2,$3) ORDER BY starts_at,ends_at",
                 code,
                 start,
                 end,

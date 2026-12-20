@@ -1,9 +1,10 @@
 # GET /api/rooms/schedules in one statement: a row per active room (kind
 # "room", first) and then each piece of its day, in the order and with the
-# fields /api/rooms/{id}/schedule gives them. One statement is one snapshot,
-# so a room switched on or off meanwhile cannot go missing from the list,
-# and it is one round trip to the database instead of a transaction around
-# four reads.
+# fields /api/rooms/{id}/schedule gives them (requests and closures by
+# start then id, courses, which have no id, by start then end). One
+# statement is one snapshot, so a room switched on or off meanwhile cannot
+# go missing from the list, and it is one round trip to the database
+# instead of a transaction around four reads.
 DAY_SCHEDULES = """
 WITH active AS (SELECT id,code FROM rooms WHERE active)
 SELECT * FROM (
@@ -23,7 +24,7 @@ SELECT * FROM (
   SELECT 1,'closures',a.id,b.id,b.starts_at,b.ends_at,NULL,NULL,b.reason
   FROM active a CROSS JOIN LATERAL room_closure_blocks(a.id,$1,$2) b
 ) day
-ORDER BY part,starts_at,id
+ORDER BY part,starts_at,id,ends_at
 """
 
 FIELDS = {
