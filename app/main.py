@@ -1663,8 +1663,14 @@ def create_app(
             raise HTTPException(422, "搜尋範圍最多一年")
         start = datetime.combine(from_date, time(), TAIPEI)
         end = datetime.combine(to_date + timedelta(days=1), time(), TAIPEI)
+        # Count and page read one snapshot, so they agree.
         async with app.state.pool.acquire() as conn:
-            items, total = await closure_search(conn, start, end, limit, offset)
+            async with conn.transaction(
+                isolation="repeatable_read", readonly=True
+            ):
+                items, total = await closure_search(
+                    conn, start, end, limit, offset
+                )
         return {"items": items, "total": total}
 
     @app.post("/api/admin/room-closures/preview")
