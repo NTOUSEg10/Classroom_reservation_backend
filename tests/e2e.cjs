@@ -361,7 +361,7 @@ async function assertFirstOnboarding(browser) {
   try {
     await login(target.page, 103);
     const email = target.page.getByRole("textbox", {
-      name: /^已驗證的學校 Google 信箱/,
+      name: /^學校 Google 信箱/,
     });
     assert.equal(await email.inputValue(), "fixture103@email.ntou.edu.tw");
     assert.equal(await email.getAttribute("readonly"), "");
@@ -374,36 +374,61 @@ async function assertFirstOnboarding(browser) {
     await target.page
       .getByRole("textbox", { name: "聯絡電話", exact: true })
       .fill("0912345678");
+    const department = target.page.getByRole("button", { name: /^系所／單位/ });
+    const program = target.page.getByRole("button", { name: /^學制/ });
+    assert.equal(await program.isDisabled(), true);
+    await department.click();
     await target.page
-      .getByRole("textbox", { name: "系所 / 單位", exact: true })
-      .fill("資訊工程學系");
+      .getByRole("combobox", { name: "搜尋系所／單位" })
+      .fill("資工");
+    await target.page
+      .getByRole("option", { name: "資訊工程學系", exact: true })
+      .click();
+    await program.click();
+    await target.page
+      .getByRole("option", { name: "學士班", exact: true })
+      .click();
+    const className = target.page.getByRole("textbox", {
+      name: "班級（選填）",
+    });
+    assert.equal(await className.isDisabled(), true);
+    await target.page.getByRole("spinbutton", { name: /^年級/ }).fill("5");
+    await className.fill("甲班");
     const saved = target.page.waitForResponse(
       (response) =>
         new URL(response.url()).pathname === "/api/auth/register" &&
         response.request().method() === "POST",
     );
     await target.page
-      .getByRole("button", { name: "完成資料並啟用借用", exact: true })
+      .getByRole("button", { name: /^完成資料並啟用借用/ })
       .click();
     const response = await saved;
     assert.equal(response.status(), 201, await response.text());
-    assert.deepEqual(Object.keys(response.request().postDataJSON()).sort(), [
-      "department",
-      "institutional_id",
-      "name",
-      "phone",
-    ]);
+    assert.deepEqual(response.request().postDataJSON(), {
+      name: "首次 OAuth 借用人",
+      phone: "0912345678",
+      affiliation: {
+        department: "資訊工程學系",
+        program: "學士班",
+        year: 5,
+        class_name: "甲班",
+      },
+      institutional_id: "TEST000103",
+    });
     const profile = await response.json();
     assert.equal(profile.id, sessions["103"].user.id);
     assert.equal(profile.role, "borrower");
     assert.equal(profile.verified, true);
     await target.page
-      .getByText("基本資料已完成，您現在可以提出借用申請。", { exact: true })
+      .getByText("基本資料已完成，你現在可以提出借用申請。", { exact: true })
       .waitFor();
     await target.page.reload();
     await target.page
       .locator("main")
       .getByText("首次 OAuth 借用人", { exact: true })
+      .waitFor();
+    await target.page
+      .getByText("學士班・5 年級・甲班", { exact: true })
       .waitFor();
     assert.equal(
       await target.page

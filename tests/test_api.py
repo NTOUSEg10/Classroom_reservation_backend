@@ -47,12 +47,23 @@ async def test_google_identity_onboards_without_roster_or_auth_mutation(
         "profile": None,
     }
     assert (await api.get("/api/me", headers=headers)).status_code == 403
+    payload = onboarding_payload()
+    payload["affiliation"] = {
+        "department": payload.pop("department"),
+        "program": "學士班",
+        "year": 5,
+        "class_name": " 甲班 ",
+    }
     created = await api.post(
-        "/api/auth/register", headers=headers, json=onboarding_payload()
+        "/api/auth/register", headers=headers, json=payload
     )
     assert created.status_code == 201, created.text
     profile = created.json()
     assert profile["id"] == user["id"] and profile["email"] == user["email"]
+    assert profile["department"] == "資訊工程學系"
+    assert profile["study_program"] == "學士班"
+    assert profile["study_year"] == 5
+    assert profile["class_name"] == "甲班"
     assert (
         profile["role"] == "borrower"
         and profile["verified"]
