@@ -34,6 +34,10 @@ PARAMS = {
     "canny_lo": 40,
     "canny_hi": 120,
     "frame_paper": 0.7,
+    # Nested frames (holder, sheet edge, printed border) lie this close
+    # together, as a share of the photo's width; a room or the building
+    # outline lies much further in.
+    "frame_hug": 0.08,
     "room_paper": 0.8,
     "max_aspect": 6,
     # Share of a room's outline on drawn walls, not on gaps sealed shut:
@@ -92,8 +96,32 @@ def paper_mask(image: np.ndarray) -> np.ndarray:
     return (hsv[..., 1] < 60) & (value > np.median(value) * 0.8)
 
 
+def order_corners(quad: np.ndarray) -> np.ndarray:
+    """(tl, tr, br, bl) of four points."""
+    total, diff = quad.sum(1), np.diff(quad, axis=1).ravel()
+    return np.float32(
+        [
+            quad[np.argmin(total)],
+            quad[np.argmin(diff)],
+            quad[np.argmax(total)],
+            quad[np.argmax(diff)],
+        ]
+    )
+
+
+def hugs(inner: np.ndarray, outer: np.ndarray, reach: float) -> bool:
+    """Whether inner is a frame just inside outer: every corner within
+    reach of outer's matching one, and none outside it."""
+    contour = outer.reshape(-1, 1, 2)
+    return all(
+        cv2.pointPolygonTest(contour, (float(x), float(y)), False) >= 0
+        for x, y in inner
+    ) and bool(np.linalg.norm(inner - outer, axis=1).max() <= reach)
+
+
 def find_frame(image: np.ndarray) -> np.ndarray | None:
-    """Corners (tl, tr, br, bl) of the sign: the biggest mostly-white quad."""
+    """Corners (tl, tr, br, bl) of the sign: the printed border, innermost
+    of the nested, mostly-white quads around the drawing."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(
         cv2.GaussianBlur(gray, (5, 5), 0),
@@ -106,6 +134,7 @@ def find_frame(image: np.ndarray) -> np.ndarray | None:
     )
     paper = paper_mask(image)
     area = image.shape[0] * image.shape[1]
+    frames = []
     for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:40]:
         approx = cv2.approxPolyDP(
             contour, 0.02 * cv2.arcLength(contour, True), True
@@ -118,19 +147,24 @@ def find_frame(image: np.ndarray) -> np.ndarray | None:
             continue
         mask = np.zeros(gray.shape, np.uint8)
         cv2.fillPoly(mask, [approx], 1)
-        if paper[mask > 0].mean() < PARAMS["frame_paper"]:
+        share = paper[mask > 0].mean()
+        if share < PARAMS["frame_paper"]:
             continue  # wall tiles or a window, not the sign
-        quad = approx.reshape(4, 2).astype(np.float32)
-        total, diff = quad.sum(1), np.diff(quad, axis=1).ravel()
-        return np.float32(
-            [
-                quad[np.argmin(total)],
-                quad[np.argmin(diff)],
-                quad[np.argmax(total)],
-                quad[np.argmax(diff)],
-            ]
-        )
-    return None
+        quad = order_corners(approx.reshape(4, 2).astype(np.float32))
+        frames.append((quad, share))
+    if not frames:
+        return None
+    # A sign in a holder has several frames: the holder, the sheet's edge,
+    # the printed border. Whether each closes up turns on glare, exposure
+    # and scaling. Start from the whitest (the sheet, not a wall or board
+    # around it) and step inward to the printed border, which always does.
+    start = max(range(len(frames)), key=lambda i: frames[i][1])
+    frame = frames[start][0]
+    reach = PARAMS["frame_hug"] * image.shape[1]
+    for inner, _ in frames[start + 1 :]:
+        if hugs(inner, frame, reach):
+            frame = inner
+    return frame
 
 
 def flatten(image: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
