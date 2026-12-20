@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -87,6 +87,51 @@ async def closure_history(conn, now: datetime):
            ORDER BY c.created_at DESC,c.id,r.building,r.code""",
         now,
     )
+    return closure_batches(rows)
+
+
+# Columns closure_batches groups: one row per room of a batch.
+BATCH_COLUMNS = """c.id,c.starts_at,c.ends_at,c.reason,c.created_at,c.cancelled_count,
+                  m.room_id,m.released_at,r.name,r.code,r.building,r.active"""
+
+
+def add_year(day: date) -> date:
+    """The same day a year on; 29 February becomes 28 February."""
+    try:
+        return day.replace(year=day.year + 1)
+    except ValueError:
+        return day.replace(year=day.year + 1, day=28)
+
+
+async def closure_search(
+    conn, start: datetime, end: datetime, limit: int, offset: int
+):
+    """Batches whose period overlaps [start, end), latest start first."""
+    total = await conn.fetchval(
+        "SELECT count(*) FROM room_closures WHERE starts_at<$2 AND ends_at>$1",
+        start,
+        end,
+    )
+    rows = await conn.fetch(
+        f"""WITH page AS (
+             SELECT id,starts_at FROM room_closures
+             WHERE starts_at<$2 AND ends_at>$1
+             ORDER BY starts_at DESC,id LIMIT $3 OFFSET $4
+           )
+           SELECT {BATCH_COLUMNS}
+           FROM page JOIN room_closures c ON c.id=page.id
+           JOIN room_closure_rooms m ON m.closure_id=c.id
+           JOIN rooms r ON r.id=m.room_id
+           ORDER BY page.starts_at DESC,c.id,r.building,r.code""",
+        start,
+        end,
+        limit,
+        offset,
+    )
+    return closure_batches(rows), total
+
+
+def closure_batches(rows):
     batches = {}
     for row in rows:
         batch = batches.setdefault(

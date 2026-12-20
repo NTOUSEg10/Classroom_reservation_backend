@@ -94,9 +94,11 @@ from .room_closures import (
     ClosureCreate,
     ClosureRelease,
     ClosureWindow,
+    add_year,
     closure_history,
     closure_impact,
     closure_rooms,
+    closure_search,
     ensure_room_open,
 )
 from .rules import (
@@ -1644,6 +1646,33 @@ def create_app(
         async with app.state.pool.acquire() as conn:
             return {"items": await closure_history(conn, clock())}
 
+    @app.get("/api/admin/room-closures/history")
+    async def search_room_closures(
+        from_date: date = Query(alias="from"),
+        to_date: date = Query(alias="to"),
+        limit: int = Query(5, ge=1, le=50),
+        offset: int = Query(0, ge=0),
+        user=Depends(current_admin),
+    ):
+        # Taipei days, both ends included; at most a year, up to today.
+        if from_date > to_date:
+            raise HTTPException(422, "起始日不可晚於結束日")
+        if to_date > clock().astimezone(TAIPEI).date():
+            raise HTTPException(422, "結束日最晚為今天")
+        if to_date > add_year(from_date):
+            raise HTTPException(422, "搜尋範圍最多一年")
+        start = datetime.combine(from_date, time(), TAIPEI)
+        end = datetime.combine(to_date + timedelta(days=1), time(), TAIPEI)
+        # Count and page read one snapshot, so they agree.
+        async with app.state.pool.acquire() as conn:
+            async with conn.transaction(
+                isolation="repeatable_read", readonly=True
+            ):
+                items, total = await closure_search(
+                    conn, start, end, limit, offset
+                )
+        return {"items": items, "total": total}
+
     @app.post("/api/admin/room-closures/preview")
     async def preview_room_closure(
         data: ClosureWindow, user=Depends(current_admin)
@@ -2027,6 +2056,12 @@ def create_app(
                 )
             except floor_plan_detect.PhotoError as error:
                 raise HTTPException(422, str(error)) from None
+        # Nothing drafted: not stored, so a failed photo leaves no files.
+        if not rooms:
+            raise HTTPException(
+                422,
+                "無法辨識這張照片：沒找到任何房間。請正對平面圖拍下整面、避開反光後重新上傳。",
+            )
         photo = uuid4()
         for name, body, mime in [
             (f"original.{'jpg' if kind == 'jpeg' else kind}", content, kind),
