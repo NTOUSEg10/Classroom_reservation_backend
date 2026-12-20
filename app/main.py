@@ -34,6 +34,7 @@ from .auth import (
 from .campus_units import DEPARTMENT_PROGRAMS, STAFF_PROGRAM
 from .config import Settings, database_ssl_context
 from . import floor_plan_detect
+from .room_schedules import DAY_SCHEDULES, day_schedules
 from .floor_plans import (
     PLAN_ID,
     PLANS_JSON,
@@ -624,56 +625,13 @@ def create_app(
 
     @app.get("/api/rooms/schedules")
     async def schedules(start: datetime, end: datetime, pending: bool = False):
-        # Every active room's /schedule for one day in three set queries:
-        # the homepage draws a day bar per room, and a request per room
-        # flooded the pool once the full classroom list was imported.
+        # Every active room's /schedule for one day: the homepage draws a day
+        # bar per room, and a request per room flooded the pool once the full
+        # classroom list was imported. One statement (see room_schedules).
         validate_interval(start, end, max_days=1)
         async with app.state.pool.acquire() as conn:
-            # One snapshot for all four reads: a room switched on or off
-            # between them would otherwise be missing from the id list.
-            async with conn.transaction(
-                isolation="repeatable_read", readonly=True
-            ):
-                ids = await conn.fetch("SELECT id FROM rooms WHERE active")
-                rows = await conn.fetch(
-                    """SELECT r.room_id,r.id,r.starts_at,r.ends_at,r.status
-                  FROM reservations r JOIN rooms ON rooms.id=r.room_id AND rooms.active
-                  WHERE r.starts_at<$2 AND r.ends_at>$1
-                  AND (r.status IN ('approved','checked_out') OR ($3 AND r.status='pending'))
-                  ORDER BY r.starts_at""",
-                    start,
-                    end,
-                    pending,
-                )
-                courses = await conn.fetch(
-                    """SELECT rooms.id AS room_id,b.* FROM rooms
-                  CROSS JOIN LATERAL room_course_blocks(rooms.code,$1,$2) b
-                  WHERE rooms.active ORDER BY b.starts_at""",
-                    start,
-                    end,
-                )
-                closures = await conn.fetch(
-                    """SELECT rooms.id AS room_id,b.* FROM rooms
-                  CROSS JOIN LATERAL room_closure_blocks(rooms.id,$1,$2) b
-                  WHERE rooms.active ORDER BY b.starts_at,b.id""",
-                    start,
-                    end,
-                )
-        items = {
-            str(row["id"]): {"items": [], "courses": [], "closures": []}
-            for row in ids
-        }
-        for key, found in (
-            ("items", rows),
-            ("courses", courses),
-            ("closures", closures),
-        ):
-            for row in found:
-                entry = dict(row)
-                room = items.get(str(entry.pop("room_id")))
-                if room is not None:
-                    room[key].append(entry)
-        return {"items": items}
+            rows = await conn.fetch(DAY_SCHEDULES, start, end, pending)
+        return {"items": day_schedules(rows)}
 
     @app.get("/api/rooms/{room_id}/schedule")
     async def schedule(
@@ -694,14 +652,14 @@ def create_app(
                 """SELECT id,starts_at,ends_at,status FROM reservations
               WHERE room_id=$1 AND starts_at<$3 AND ends_at>$2
               AND (status IN ('approved','checked_out') OR ($4 AND status='pending'))
-              ORDER BY starts_at""",
+              ORDER BY starts_at,id""",
                 room_id,
                 start,
                 end,
                 pending,
             )
             courses = await conn.fetch(
-                "SELECT * FROM room_course_blocks($1,$2,$3) ORDER BY starts_at",
+                "SELECT * FROM room_course_blocks($1,$2,$3) ORDER BY starts_at,ends_at",
                 code,
                 start,
                 end,
