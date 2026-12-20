@@ -109,7 +109,7 @@ DISPATCH_SECRET 是自行產生的隨機共享密鑰：
 
 樓層平面圖是向量資料（`GET /api/floor-plans`，公開唯讀），教室用代碼對應位置，重建 rooms 表不影響。管理員在前端「平面圖」頁建立：
 
-1. 上傳牆上逃生圖的照片（`POST /api/admin/floor-plans/photos`，JPEG/PNG/WebP ≤15MB）。後端用 OpenCV（[app/floor_plan_detect.py](app/floor_plan_detect.py)）找出告示牌、拉正透視，並框出候選房間；原圖與拉正圖存在 private bucket `floor-plan-photos`。
+1. 上傳牆上逃生圖的照片（`POST /api/admin/floor-plans/photos`，JPEG/PNG/WebP ≤5MB；前端會先把長邊縮到 2560px）。後端用 OpenCV（[app/floor_plan_detect.py](app/floor_plan_detect.py)）找出告示牌、拉正透視，並框出候選房間；原圖與拉正圖存在 private bucket `floor-plan-photos`。
 2. 在拉正圖上修正框；點房間內部可自動抓那一間（`POST …/photos/{photo}/grab`）。
 3. 存檔（`PUT /api/admin/floor-plans/{id}`，整張覆蓋）；`DELETE` 刪除。教室代碼須存在於 rooms，且同一間只能在一張平面圖上。
 

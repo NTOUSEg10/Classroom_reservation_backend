@@ -1929,8 +1929,9 @@ def create_app(
         return {"id": room_id, "active": data.active}
 
     PHOTO_BUCKET = "floor-plan-photos"
-    PHOTO_LIMIT = 15 * 1024 * 1024
-    # Phone photos run to 15 MB: far past the 1.5 s meant for auth calls.
+    # The browser shrinks photos to a 2560 px long edge (1–2 MB) first.
+    PHOTO_LIMIT = 5 * 1024 * 1024
+    # Storing photos takes far longer than the 1.5 s meant for auth calls.
     PHOTO_TIMEOUT = httpx.Timeout(60.0, connect=5.0)
 
     async def plan_photo(request, photo: UUID):
@@ -2052,7 +2053,7 @@ def create_app(
         kind = floor_plan_detect.image_type(content)
         if len(content) > PHOTO_LIMIT or kind is None:
             raise HTTPException(
-                422, "照片僅接受 JPEG、PNG 或 WebP，且不得超過 15MB"
+                422, "照片僅接受 JPEG、PNG 或 WebP，且不得超過 5MB"
             )
         async with app.state.detect_slots:
             try:

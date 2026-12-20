@@ -97,7 +97,7 @@ async def test_photo_upload_is_for_admins_and_real_photos_only(
     for content, mime in [
         (b'<svg onload="alert(1)"></svg>', "image/svg+xml"),
         (b"\xff\xd8\xff" + bytes(64), "image/jpeg"),
-        (b"\xff\xd8\xff" + bytes(15 * 1024 * 1024), "image/jpeg"),
+        (b"\xff\xd8\xff" + bytes(5 * 1024 * 1024), "image/jpeg"),
     ]:
         response = await upload(api, auth, admin, content, mime)
         assert response.status_code == 422, response.text
