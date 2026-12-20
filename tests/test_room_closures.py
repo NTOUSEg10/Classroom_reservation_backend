@@ -295,3 +295,49 @@ async def test_closure_history_searches_overlapping_days_latest_first(
     assert (await search("2026-10-13", "2026-10-21")).status_code == 422
     assert (await search("2025-10-19", "2026-10-20")).status_code == 422
     assert (await search("2025-10-20", "2026-10-20")).status_code == 200
+
+
+async def test_closure_keeps_the_scope_it_was_set_with(api, db, auth, admin):
+    headers = auth.headers(admin)
+    building = await db.fetchval(
+        "SELECT building FROM rooms WHERE id=$1", ROOM_ID
+    )
+    elsewhere = await db.fetchval(
+        "SELECT id FROM rooms WHERE active AND building<>$1 LIMIT 1", building
+    )
+    assert elsewhere
+
+    async def create(rooms, **scope):
+        return await api.post(
+            CLOSURES, headers=headers, json={**draft(rooms), **scope}
+        )
+
+    assert (await create([ROOM_ID], scope="building")).status_code == 422
+    assert (
+        await create([ROOM_ID], scope="rooms", scope_building=building)
+    ).status_code == 422
+    mixed = await create(
+        [ROOM_ID, elsewhere], scope="building", scope_building=building
+    )
+    assert mixed.status_code == 422, mixed.text
+
+    kept = draft([ROOM_ID])
+    first = await api.post(
+        CLOSURES,
+        headers=headers,
+        json={**kept, "scope": "building", "scope_building": building},
+    )
+    assert first.status_code == 201, first.text
+    changed = await api.post(
+        CLOSURES, headers=headers, json={**kept, "scope": "rooms"}
+    )
+    assert changed.status_code == 409, changed.text
+    legacy = await create([elsewhere])
+    assert legacy.status_code == 201, legacy.text
+
+    items = (await api.get(CLOSURES, headers=headers)).json()["items"]
+    scopes = {
+        item["id"]: (item["scope"], item["scope_building"]) for item in items
+    }
+    assert scopes[kept["id"]] == ("building", building)
+    assert scopes[legacy.json()["id"]] == (None, None)
