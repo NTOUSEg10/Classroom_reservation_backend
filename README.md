@@ -143,14 +143,48 @@ python -m scripts.db migrate    # 依序套用 supabase/migrations/ 裡待套用
 
 ## 部署與維運
 
-前端獨立 npm ci／npm run build，再交付 build 產物。compose 的 FRONTEND_BUILD_DIR 可指定路徑，預設同層 `../frontend/build`；後端映像不包含前端原始碼、tests 或 secrets。
+正式環境放在一台 Linux 主機，經 Cloudflare Tunnel 對外，不開任何對外 port：
 
-後端 `.env` 設 ENVIRONMENT=production、DEMO_DATA=false、HTTPS FRONTEND_ORIGIN／SUPABASE_URL、受限 DB 連線、推播設定及 APP_DOMAIN；確認 DNS 與防火牆後執行：
-
-```powershell
-docker compose up --build -d
+```text
+瀏覽器 ─HTTPS→ Cloudflare ─Tunnel→ cloudflared（主機）─HTTP→ 127.0.0.1:1357
+  → web（Caddy：靜態前端、/api 轉發）→ api（Uvicorn＋推播 worker）→ Supabase
 ```
 
-Caddy 管理 TLS、HTTP redirect HTTPS 及 HSTS。API 只在私有 network，Uvicorn 只信任指定 Caddy proxy。SvelteKit build 產生精確 hash CSP；Caddy header 僅加入相容 document／framing 規則，新增 script-src／default-src header 須允許相同 bootstrap hashes。Docker、真憑證與 Google OAuth 仍須外部驗收。
+- 前端 repo 的 `Dockerfile` 打包前端並放進 Caddy；`deploy/Caddyfile` 只聽 HTTP，信任 cloudflared 帶來的 `X-Forwarded-Proto: https`，以 `CF-Connecting-IP` 作為使用者 IP 轉給 API。
+- `compose.yaml` 只把 web 綁在 `127.0.0.1:${HTTP_PORT}`（Docker 開的 port 會繞過 ufw，所以不綁 0.0.0.0）。Uvicorn 只信任 web 容器（172.28.0.2）的轉發 header。
+- 資料庫 CA 憑證由主機掛進容器，`.env` 裡的 `DATABASE_SSL_CA_FILE` 會被 compose 改成容器內路徑。
+
+### 上線步驟
+
+1. 前後端 repo clone 在同一層（或在 `.env` 設 `FRONTEND_DIR`）：
+
+   ```bash
+   git clone <frontend repo> Classroom_reservation_frontend
+   git clone <backend repo> Classroom_reservation_backend
+   ```
+
+2. 在後端 repo 建 `.env`（從 `.env.example` 複製），至少設定：`ENVIRONMENT=production`、`DEMO_DATA=false`、`FRONTEND_ORIGIN=https://<網域>`、`ENABLE_NOTIFICATION_WORKER=true`，以及資料庫、Supabase、推播金鑰。`.env` 不進 repo。
+3. 從 Supabase（Project Settings → Database → SSL Configuration）下載 CA 憑證，放到 `secrets/db-ca.crt`（或用 `DATABASE_CA_HOST_FILE` 指到別處）。
+4. Cloudflare Tunnel 加 Public Hostname：`<網域>` → `http://127.0.0.1:1357`；並對這個網域關掉 Rocket Loader 與 Email Address Obfuscation（會插入 script，被 CSP 擋掉）。
+5. Supabase → Authentication → URL Configuration：Site URL 設 `https://<網域>`，Redirect URLs 加 `https://<網域>/auth/callback`。
+6. 先備份並套用待套用的 migration（新版程式依賴新的資料表欄位，例如停借範圍）：
+
+   ```bash
+   python -m scripts.db backup
+   python -m scripts.db status
+   python -m scripts.db migrate
+   ```
+
+7. 啟動：
+
+   ```bash
+   docker compose up --build -d
+   docker compose ps          # api 要是 healthy
+   curl -sI http://127.0.0.1:1357/ | head -1
+   ```
+
+更新版本：兩個 repo 都 `git pull`，有新 migration 就先套用（步驟 6），再跑一次 `docker compose up --build -d`。
+
+經 Cloudflare 的請求若 100 秒內沒有回應會變成 524；平面圖照片辨識通常幾秒，主機很忙時才可能碰到。只能有一個 api 容器（推播 worker 在裡面）。
 
 GET /api/health 檢查 DB readiness；監控 5xx／409、API max／p95、pending outbox 年齡、push_dispatch_failed 與 push_emission_budget_exceeded。升級前備份 DB；回復應用映像不能自動回滾 SQL。正式唯讀 smoke 使用 HTTPS TEST_API_URL 與專用校園 Google borrower token，執行 `python -m scripts.verify_supabase`；仍須另跑 staging 100 人負載及實機推播。
