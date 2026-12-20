@@ -425,16 +425,23 @@ def create_app(
                 if profile["email"] != identity["email"]:
                     raise HTTPException(403, "校園帳號資料不符，請洽管理員")
                 return dict(profile)
+            affiliation = data.affiliation
             result = await conn.fetchrow(
-                """INSERT INTO profiles(id,name,email,phone,department,institutional_id,verified,created_at)
-              VALUES($1,$2,$3,$4,$5,$6,true,$7) RETURNING *""",
+                """INSERT INTO profiles(
+                       id,name,email,phone,department,institutional_id,
+                       verified,created_at,study_program,study_year,class_name
+                   )
+                   VALUES($1,$2,$3,$4,$5,$6,true,$7,$8,$9,$10) RETURNING *""",
                 identity["id"],
                 data.name,
                 identity["email"],
                 data.phone,
-                data.department,
+                affiliation.department if affiliation else data.department,
                 data.institutional_id,
                 clock(),
+                affiliation.program if affiliation else None,
+                affiliation.year if affiliation else None,
+                affiliation.class_name if affiliation else None,
             )
             await audit(
                 conn,

@@ -35,21 +35,6 @@ ContactPhone = Annotated[
 ]
 
 
-class Register(Input):
-    name: ContactName
-    phone: ContactPhone
-    department: str = Field(min_length=1, max_length=100)
-    institutional_id: str = Field(pattern=r"^[A-Za-z0-9]{6,16}$")
-
-    @field_validator("name", "phone", "department", "institutional_id")
-    @classmethod
-    def trim_required(cls, value):
-        value = value.strip()
-        if not value:
-            raise ValueError("欄位不可空白")
-        return value
-
-
 class AcademicAffiliation(Input):
     department: str
     program: str
@@ -68,6 +53,20 @@ class AcademicAffiliation(Input):
             raise ValueError("請選擇該系所提供的學制")
         elif self.year is None:
             raise ValueError("請填寫年級")
+        return self
+
+
+class Register(Input):
+    name: ContactName
+    phone: ContactPhone
+    institutional_id: str = Field(pattern=r"^[A-Za-z0-9]{6,16}$")
+    affiliation: AcademicAffiliation | None = None
+    department: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def require_affiliation_or_legacy_department(self) -> Self:
+        if (self.affiliation is None) == (self.department is None):
+            raise ValueError("請擇一提供系所／單位或完整的系所學制資料")
         return self
 
 
