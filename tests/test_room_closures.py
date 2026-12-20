@@ -253,3 +253,45 @@ async def test_disabled_rooms_require_reselecting_before_creating_a_closure(
     )
     assert preview.status_code == 409, preview.text
     assert (await db.fetchval("SELECT count(*) FROM room_closures")) == 0
+
+
+async def test_closure_history_searches_overlapping_days_latest_first(
+    api, auth, admin, clock
+):
+    headers = auth.headers(admin)
+    for start, end in [
+        ("08:00", "10:00"),
+        ("13:00", "15:00"),
+        ("18:00", "20:00"),
+    ]:
+        created = await api.post(
+            CLOSURES, headers=headers, json=draft([ROOM_ID], start, end)
+        )
+        assert created.status_code == 201, created.text
+    clock.now = datetime.fromisoformat("2026-10-20T09:00:00+08:00")
+
+    async def search(start, end, **extra):
+        return await api.get(
+            CLOSURES + "/history",
+            headers=headers,
+            params={"from": start, "to": end, **extra},
+        )
+
+    page = await search("2026-10-13", "2026-10-13", limit=2)
+    assert page.status_code == 200, page.text
+    body = page.json()
+    assert body["total"] == 3
+    assert [item["starts_at"][11:16] for item in body["items"]] == [
+        "10:00",  # 18:00 Taipei, in UTC
+        "05:00",
+    ]
+    assert body["items"][0]["rooms"][0]["id"] == str(ROOM_ID)
+    rest = (await search("2026-10-13", "2026-10-13", limit=2, offset=2)).json()
+    assert [item["starts_at"][11:16] for item in rest["items"]] == ["00:00"]
+    assert (await search("2026-10-14", "2026-10-20")).json()["total"] == 0
+    assert (await search("2026-10-01", "2026-10-12")).json()["total"] == 0
+
+    assert (await search("2026-10-14", "2026-10-13")).status_code == 422
+    assert (await search("2026-10-13", "2026-10-21")).status_code == 422
+    assert (await search("2025-10-19", "2026-10-20")).status_code == 422
+    assert (await search("2025-10-20", "2026-10-20")).status_code == 200
