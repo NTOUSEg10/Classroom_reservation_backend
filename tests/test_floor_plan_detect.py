@@ -191,3 +191,54 @@ def test_suggests_a_crop_around_the_building(photo):
     # ... but the legend and title block below are not.
     assert w * h < 0.75 * width * height
     assert y + h < 0.9 * height
+
+
+def sign_corners(image):
+    """The sign's corners found in image, as fractions of its width."""
+    flat, matrix, found = detect.flatten(image)
+    assert found, "sign not found"
+    height, width = flat.shape[:2]
+    corners = np.float32([[0, 0], [width, 0], [width, height], [0, height]])
+    back = cv2.perspectiveTransform(
+        corners.reshape(-1, 1, 2), np.linalg.inv(matrix)
+    )
+    return back.reshape(4, 2) / image.shape[1]
+
+
+def resaved(image, width, edge, quality):
+    """image as a phone of that width took it, shrunk to edge and saved."""
+    scale = width / image.shape[1]
+    image = cv2.resize(
+        image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+    )
+    scale = min(1, edge / max(image.shape[:2]))
+    image = cv2.resize(
+        image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+    )
+    ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return detect.decode(data.tobytes())
+
+
+@pytest.mark.parametrize("photo", ["eng2a-2f.jpg", "ecg-1f.jpg"])
+@pytest.mark.parametrize(
+    "width, edge, quality",
+    [
+        (4032, 4032, 92),
+        (4032, 3200, 90),
+        (4032, 2560, 90),  # what the browser uploads
+        (4032, 2048, 85),
+        (3024, 2560, 90),
+        (2212, 1600, 80),
+    ],
+)
+def test_finds_the_same_sign_however_the_photo_was_resized(
+    photo, width, edge, quality
+):
+    # A sign hung in a holder has two frames, the holder's and the printed
+    # border; which one is found must not depend on noise or scaling.
+    image = detect.decode((FIXTURES / photo).read_bytes())
+    expected = sign_corners(image)
+    found = sign_corners(resaved(image, width, edge, quality))
+    assert np.abs(found - expected).max() < 0.01, np.round(
+        (found - expected) * 100, 1
+    )
