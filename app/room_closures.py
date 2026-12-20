@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -27,6 +28,15 @@ class ClosureWindow(Input):
 class ClosureCreate(ClosureWindow):
     id: UUID
     cancel_ids: set[UUID] = Field(default_factory=set)
+    # How the rooms were chosen; left out by older clients.
+    scope: Literal["all", "building", "rooms"] | None = None
+    scope_building: str | None = Field(None, min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def building_with_its_scope(self):
+        if (self.scope == "building") != (self.scope_building is not None):
+            raise ValueError("指定系館時須填系館，其他範圍不填")
+        return self
 
 
 class ClosureRelease(Input):
@@ -77,6 +87,7 @@ async def closure_history(conn, now: datetime):
              SELECT id FROM room_closures ORDER BY created_at DESC,id LIMIT 20
            )
            SELECT c.id,c.starts_at,c.ends_at,c.reason,c.created_at,c.cancelled_count,
+                  c.scope,c.scope_building,
                   m.room_id,m.released_at,r.name,r.code,r.building,r.active
            FROM room_closures c JOIN room_closure_rooms m ON m.closure_id=c.id
            JOIN rooms r ON r.id=m.room_id
@@ -92,6 +103,7 @@ async def closure_history(conn, now: datetime):
 
 # Columns closure_batches groups: one row per room of a batch.
 BATCH_COLUMNS = """c.id,c.starts_at,c.ends_at,c.reason,c.created_at,c.cancelled_count,
+                  c.scope,c.scope_building,
                   m.room_id,m.released_at,r.name,r.code,r.building,r.active"""
 
 
@@ -143,6 +155,8 @@ def closure_batches(rows):
                 "reason": row["reason"],
                 "created_at": row["created_at"],
                 "cancelled_count": row["cancelled_count"],
+                "scope": row["scope"],
+                "scope_building": row["scope_building"],
                 "rooms": [],
             },
         )

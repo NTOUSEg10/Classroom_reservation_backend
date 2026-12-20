@@ -1712,6 +1712,8 @@ def create_app(
                     or previous["reason"] != data.reason
                     or set(previous["requested_cancel_ids"]) != data.cancel_ids
                     or {row["room_id"] for row in room_ids} != data.room_ids
+                    or previous["scope"] != data.scope
+                    or previous["scope_building"] != data.scope_building
                 ):
                     raise HTTPException(
                         409, "同一筆停借請求的內容已變更，請重新預覽"
@@ -1737,11 +1739,18 @@ def create_app(
                     now,
                 )
                 now = clock()
-                await closure_rooms(conn, data, now, lock_rooms=True)
+                targets = await closure_rooms(conn, data, now, lock_rooms=True)
+                if data.scope == "building" and any(
+                    room["building"] != data.scope_building for room in targets
+                ):
+                    raise HTTPException(
+                        422, "指定系館的停借只能包含該系館的教室"
+                    )
                 await conn.execute(
                     """INSERT INTO room_closures
-                         (id,starts_at,ends_at,reason,created_at,created_by,requested_cancel_ids)
-                       VALUES ($1,$2,$3,$4,$5,$6,$7)""",
+                         (id,starts_at,ends_at,reason,created_at,created_by,
+                          requested_cancel_ids,scope,scope_building)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
                     data.id,
                     data.starts_at,
                     data.ends_at,
@@ -1749,6 +1758,8 @@ def create_app(
                     now,
                     actor["id"],
                     sorted(data.cancel_ids),
+                    data.scope,
+                    data.scope_building,
                 )
                 await conn.execute(
                     """INSERT INTO room_closure_rooms(closure_id,room_id)

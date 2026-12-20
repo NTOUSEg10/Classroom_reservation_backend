@@ -121,6 +121,8 @@ DISPATCH_SECRET 是自行產生的隨機共享密鑰：
 python -m scripts.import_floor_plans plans.json --apply
 ```
 
+批次停借會記下當初選的範圍（全校教室、指定系館或指定教室），停借列表與歷史照此顯示；既有資料庫須先套用 [停借範圍遷移](supabase/migrations/20261229000000_room_closure_scope.sql)，否則停借相關 API 會找不到欄位。之前建立的停借沒有範圍，前端依所含教室推斷。
+
 ## 在本機管理資料庫
 
 不用到 Supabase 網頁貼 SQL。把 owner 連線字串（Supabase → Connect，`postgres` 使用者）放進 Git 忽略的 `.local/db.env`：
