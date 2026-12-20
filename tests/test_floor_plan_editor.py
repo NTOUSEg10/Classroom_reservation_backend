@@ -104,6 +104,16 @@ async def test_photo_upload_is_for_admins_and_real_photos_only(
     assert auth.objects == {}
 
 
+async def test_photo_with_no_rooms_found_is_refused_and_not_stored(
+    api, auth, admin
+):
+    blank = cv2.imencode(".png", np.full((300, 400, 3), 255, np.uint8))[1]
+    response = await upload(api, auth, admin, blank.tobytes(), "image/png")
+    assert response.status_code == 422, response.text
+    assert "沒找到任何房間" in response.json()["detail"]
+    assert auth.objects == {}
+
+
 async def test_grab_finds_the_room_under_a_click(api, auth, admin):
     uploaded = (await upload(api, auth, admin)).json()
     room = uploaded["rooms"][0]

@@ -2050,6 +2050,12 @@ def create_app(
                 )
             except floor_plan_detect.PhotoError as error:
                 raise HTTPException(422, str(error)) from None
+        # Nothing drafted: not stored, so a failed photo leaves no files.
+        if not rooms:
+            raise HTTPException(
+                422,
+                "無法辨識這張照片：沒找到任何房間。請正對平面圖拍下整面、避開反光後重新上傳。",
+            )
         photo = uuid4()
         for name, body, mime in [
             (f"original.{'jpg' if kind == 'jpeg' else kind}", content, kind),
