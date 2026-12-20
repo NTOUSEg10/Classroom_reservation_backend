@@ -1531,6 +1531,19 @@ async def test_day_schedules_for_every_room_match_each_room_schedule(
         ('1151',$1,2,'08:10','09:00','B1234567','測試課程')""",
         code,
     )
+    closure = uuid4()
+    await db.execute(
+        """INSERT INTO room_closures(id,starts_at,ends_at,reason,created_at,created_by)
+        VALUES($1,'2026-10-13T18:00:00+08:00','2026-10-13T20:00:00+08:00',
+        '測試停借',now(),$2)""",
+        closure,
+        UUID(admin["id"]),
+    )
+    await db.execute(
+        "INSERT INTO room_closure_rooms(closure_id,room_id) VALUES($1,$2)",
+        closure,
+        ROOM_ID,
+    )
     hidden = await db.fetchval(
         "SELECT id FROM rooms WHERE id<>$1 ORDER BY code LIMIT 1", ROOM_ID
     )
@@ -1555,6 +1568,7 @@ async def test_day_schedules_for_every_room_match_each_room_schedule(
     mine = items[str(ROOM_ID)]
     assert {item["status"] for item in mine["items"]} == {"approved", "pending"}
     assert [course["title"] for course in mine["courses"]] == ["測試課程"]
+    assert [item["reason"] for item in mine["closures"]] == ["測試停借"]
     assert "user_id" not in batch.text and "purpose" not in batch.text
 
     week = {**day, "end": "2026-10-15T08:00:00+08:00"}
