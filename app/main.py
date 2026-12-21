@@ -3,7 +3,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta, timezone
 from time import perf_counter
-from typing import Callable
+from typing import Callable, Literal
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -105,6 +105,7 @@ from .room_closures import (
 from .rules import (
     TAIPEI,
     ensure_eligible,
+    review_deadline,
     urgent_cutoff,
     validate_booking,
     validate_interval,
@@ -790,6 +791,7 @@ def create_app(
         building: str | None = Query(None, max_length=120),
         room_q: str = Query("", max_length=120),
         review_check: ReviewCheck | None = None,
+        mode: Literal["immediate", "scheduled"] | None = None,
         all_pending: bool = False,
         user=Depends(current_user),
     ):
@@ -827,6 +829,8 @@ def create_app(
             where.append(f"r.user_id={arg(owner)}")
         if status is not None:
             where.append(f"r.status={arg(status)}")
+        if mode is not None:
+            where.append(f"r.mode={arg(mode)}")
         if review_check:
             where.append("r.status='pending'")
             exists = "EXISTS" if review_check == "overlap" else "NOT EXISTS"
@@ -877,12 +881,14 @@ def create_app(
                     else f"({outstanding}) OR ({approved})"
                 )
         condition = " WHERE " + " AND ".join(f"({part})" for part in where)
-        # The review queue: urgent first (starts before the end of the next
-        # working day), then first come, first served. The key desk: by start
-        # time. Other lists: newest first.
+        # The review queue: immediate first (15 minutes to review), then
+        # urgent (starts before the end of the next working day), each first
+        # come, first served. The key desk: by start time. Other lists:
+        # newest first.
         if status == "pending":
             order = (
-                f" ORDER BY r.starts_at<{arg(cutoff)} DESC,r.created_at,r.id"
+                " ORDER BY r.mode='immediate' DESC,"
+                f"r.starts_at<{arg(cutoff)} DESC,r.created_at,r.id"
             )
         elif keys:
             order = " ORDER BY r.starts_at,r.id"
@@ -1054,9 +1060,14 @@ def create_app(
             raise HTTPException(409, "教室暫停借用")
         if row["ends_at"] <= now:
             raise HTTPException(409, "借用時段已結束，無法核准")
-        # Match the expiry worker's cutoff for scheduled reservations.
-        if row["mode"] == "scheduled" and row["starts_at"] <= now:
-            raise HTTPException(409, "申請已逾期（借用已開始），無法核准")
+        # Match the expiry worker's cutoff.
+        if review_deadline(row["mode"], row["starts_at"]) <= now:
+            raise HTTPException(
+                409,
+                "申請已逾期（即時借用開始逾 15 分鐘），無法核准"
+                if row["mode"] == "immediate"
+                else "申請已逾期（借用已開始），無法核准",
+            )
         if await conn.fetchval(
             """SELECT EXISTS(SELECT 1 FROM reservations WHERE room_id=$1 AND id<>$2
               AND status IN ('approved','checked_out') AND starts_at<$4 AND ends_at>$3)""",

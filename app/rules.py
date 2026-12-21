@@ -6,6 +6,9 @@ from .models import ReservationCreate
 
 
 TAIPEI = timezone(timedelta(hours=8))
+# An immediate request is for now: unreviewed this long after it starts, it
+# can no longer be approved and the worker cancels it.
+IMMEDIATE_REVIEW_WINDOW = timedelta(minutes=15)
 TRANSITIONS = {
     "pending": {"approved", "rejected", "cancelled"},
     "approved": {"checked_out", "cancelled"},
@@ -41,6 +44,14 @@ def validate_booking(data: ReservationCreate, now: datetime):
         raise HTTPException(422, "教室開放時間為同日 08:00–22:00")
     if data.mode == "immediate" and start > now + timedelta(minutes=15):
         raise HTTPException(422, "即時借用須於 15 分鐘內開始")
+
+
+def review_deadline(mode: str, starts_at: datetime) -> datetime:
+    """Past this a pending request can no longer be approved: a scheduled one
+    once it starts, an immediate one 15 minutes after."""
+    if mode == "immediate":
+        return starts_at + IMMEDIATE_REVIEW_WINDOW
+    return starts_at
 
 
 def validate_transition(current: str, target: str, reason: str | None):
