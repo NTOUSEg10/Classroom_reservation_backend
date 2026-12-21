@@ -144,7 +144,8 @@ class RoomCreate(Input):
     # None: the school has not provided it yet.
     capacity: int | None = Field(default=None, ge=1, le=1000, strict=True)
     equipment: list[str] = Field(default_factory=list, max_length=20)
-    location_text: str = Field(min_length=1, max_length=1000)
+    # Optional: the room page shows the building and floor anyway.
+    location_text: str = Field(default="", max_length=1000)
     active: bool = Field(default=True, strict=True)
 
     @field_validator("code")
