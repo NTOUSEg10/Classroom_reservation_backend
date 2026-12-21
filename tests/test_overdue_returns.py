@@ -2,11 +2,15 @@ import asyncio
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from notification_worker.overdue import REMINDER_TITLE, notify_overdue_returns
+from notification_worker.overdue import (
+    BORROWER_TITLE,
+    REMINDER_TITLE,
+    notify_overdue_returns,
+)
 from tests.harness import NOW, ROOM_ID, add_profile
 
 
-async def test_only_admins_get_one_reminder_at_thirty_minutes(
+async def test_admins_and_borrower_get_one_reminder_at_thirty_minutes(
     db, pool, auth, borrower, admin
 ):
     second_admin = await add_profile(db, auth, index=1002, role="admin")
@@ -51,13 +55,13 @@ async def test_only_admins_get_one_reminder_at_thirty_minutes(
     notes = await db.fetch(
         "SELECT user_id,reservation_id,title,created_at FROM notifications"
     )
-    assert len(notes) == 2
-    assert {row["user_id"] for row in notes} == {
-        admin_id,
-        UUID(second_admin["id"]),
+    assert len(notes) == 3
+    assert {(row["user_id"], row["title"]) for row in notes} == {
+        (admin_id, REMINDER_TITLE),
+        (UUID(second_admin["id"]), REMINDER_TITLE),
+        (borrower_id, BORROWER_TITLE),
     }
     assert {row["reservation_id"] for row in notes} == {open_loan}
-    assert {row["title"] for row in notes} == {REMINDER_TITLE}
     assert {row["created_at"] for row in notes} == {NOW}
     assert await db.fetchval("SELECT count(*) FROM violations") == 0
     assert not await db.fetchval(

@@ -5,8 +5,8 @@ from datetime import datetime
 import asyncpg
 
 from app.database import notify, transaction
-from app.notification_email import queue_notification_email
-from app.rules import IMMEDIATE_REVIEW_WINDOW, TAIPEI
+from app.notification_email import Card, queue_card_email, slot_text
+from app.rules import IMMEDIATE_REVIEW_WINDOW
 
 
 logger = logging.getLogger(__name__)
@@ -60,25 +60,25 @@ async def cancel_expired_requests(pool: asyncpg.Pool, settings, now: datetime):
                 now,
                 row["id"],
             )
-            start = (
-                row["starts_at"].astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
-            )
-            end = row["ends_at"].astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
-            await queue_notification_email(
+            slot = slot_text(row["starts_at"], row["ends_at"])
+            await queue_card_email(
                 conn,
                 settings,
                 now,
                 recipient=row["email"],
                 event_key=f"reservation-expired/{row['id']}",
                 subject="海大教室借用｜申請已取消",
-                message=(
-                    f"教室：{row['room_name']}\n"
-                    f"借用時段：{start} 至 {end}（台灣時間）\n"
-                    f"結果：{EXPIRED_REASON}\n"
-                    "查看借用紀錄："
-                    + settings.frontend_origin.rstrip("/")
-                    + "/reservations"
+                card=Card(
+                    tone="off",
+                    chip="已自動取消",
+                    title="申請逾期未審核，已自動取消",
+                    lead="管理員沒能在時限內審核這筆申請，系統已自動取消。"
+                    "如果還需要教室，請重新申請。",
+                    action="重新查詢教室",
+                    path="/",
+                    rows=(("教室", row["room_name"]), ("時段", slot)),
                 ),
+                preheader=f"{row['room_name']}・{slot}：已自動取消",
             )
         return [row["id"] for row in rows]
 

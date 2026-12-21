@@ -81,7 +81,7 @@ SQL 排他約束、row locks、RLS／grants 與 API 用真實 PostgreSQL 驗證�
 
 在既有資料庫啟用新版寄信功能前，請先套用 [Email 寄信佇列遷移](supabase/migrations/20261217000000_email_outbox.sql)。新建資料庫的 `schema.sql` 已包含這張表。
 
-後端設定 `RESEND_API_KEY` 與 `RESEND_FROM_EMAIL` 後，核准、拒絕、記點與手動停權會將郵件和業務資料存入同一筆交易。啟用 `ENABLE_NOTIFICATION_WORKER=true` 會在背景寄送，即使關閉裝置推播也可寄信。寄件工作會保留在資料庫，服務重新啟動後可繼續處理。
+後端設定 `RESEND_API_KEY` 與 `RESEND_FROM_EMAIL` 後，核准、拒絕、管理員取消借用（含時段停借造成的取消）、逾期未審核自動取消、記點、手動停權與恢復借用資格會將郵件和業務資料存入同一筆交易。借用人自己取消不寄信。信件以網站配色的 HTML 寄出（版面在 `app/notification_email.py`），同時附上相同內容的純文字版，供不顯示 HTML 的信箱使用。啟用 `ENABLE_NOTIFICATION_WORKER=true` 會在背景寄送，即使關閉裝置推播也可寄信。寄件工作會保留在資料庫，服務重新啟動後可繼續處理。
 
 連線中斷、服務暫時失敗或限流時，寄信間隔從 30 秒起逐次加倍至一小時，並遵守較長的 `Retry-After` 秒數。補寄會沿用相同內容與事件識別碼。Resend 接受後即停止。永久錯誤或自首次嘗試起已滿 23 小時 59 分鐘的事件會停止自動寄送，避免在 [Resend 的 24 小時去重期限](https://resend.com/docs/dashboard/emails/idempotency-keys)外重複寄信。維運者可查詢 `email_outbox` 裡 `next_attempt_at IS NULL AND accepted_at IS NULL` 的紀錄與 `last_error`。先前版本漏寄的信不會回填。
 
@@ -89,7 +89,7 @@ SQL 排他約束、row locks、RLS／grants 與 API 用真實 PostgreSQL 驗證�
 
 ## 推播與圖資
 
-借用結束滿 30 分鐘且鑰匙仍未歸還時，通知 worker 會在下一次檢查時向管理員的通知中心各新增一則提醒。已訂閱裝置推播的管理員也可收到推播。每筆借用只提醒一次，是否記點由管理員決定。啟用 `ENABLE_NOTIFICATION_WORKER` 即會檢查逾期，站內提醒可在關閉背景推播時使用。
+借用結束滿 30 分鐘且鑰匙仍未歸還時，通知 worker 會在下一次檢查時向管理員的通知中心各新增一則提醒，並提醒借用人盡快歸還。已訂閱裝置推播的人也可收到推播。每筆借用只提醒一次，是否記點由管理員決定。啟用 `ENABLE_NOTIFICATION_WORKER` 即會檢查逾期，站內提醒可在關閉背景推播時使用。
 
 ```powershell
 deno run --allow-write scripts/generate-vapid.ts .local/vapid-private.json
@@ -105,13 +105,23 @@ DISPATCH_SECRET 是自行產生的隨機共享密鑰：
 
 輸出同時填入後端 `.env` 與 Edge Function 同名 Secret。開發環境且 PUSH_DISPATCH_ENABLED=false 可留空；正式設定必須完整。worker outbox 保證持久、失敗重試及 lease 恢復；provider／裝置三秒延遲须真實驗收。
 
-Storage room-maps 是 private bucket，僅接受 ≤2MB PNG/WebP；管理員 API 回短效 signed URL。無校方圖資時顯示同源 SVG 示意圖及持續可見的文字位置，2 秒失敗降級。示範位置需校方確認後更新 location_verified。
+教室頁的位置圖用校園地圖與樓層平面圖，不再個別上傳教室圖資（舊的 `rooms.map_path` 欄位與 room-maps bucket 保留未用）。示範位置需校方確認後更新 location_verified。
 
-樓層平面圖是向量資料（`GET /api/floor-plans`，公開唯讀），由牆上逃生圖照片描出，存在 [data/floor-plans.json](data/floor-plans.json)；教室用代碼對應位置，重建 rooms 表不影響。既有資料庫先套用 [平面圖遷移](supabase/migrations/20261225000000_floor_plans.sql)，再以 owner 連線匯入（不加 `--apply` 只驗證）：
+樓層平面圖是向量資料（`GET /api/floor-plans`，公開唯讀），教室用代碼對應位置，重建 rooms 表不影響。管理員在前端「平面圖」頁建立：
+
+1. 上傳牆上逃生圖的照片（`POST /api/admin/floor-plans/photos`，JPEG/PNG/WebP ≤5MB；前端會先把長邊縮到 2560px）。後端用 OpenCV（[app/floor_plan_detect.py](app/floor_plan_detect.py)）找出告示牌、拉正透視，並框出候選房間；原圖與拉正圖存在 private bucket `floor-plan-photos`。
+2. 在拉正圖上修正框；點房間內部可自動抓那一間（`POST …/photos/{photo}/grab`）。
+3. 存檔（`PUT /api/admin/floor-plans/{id}`，整張覆蓋）；`DELETE` 刪除。教室代碼須存在於 rooms，且同一間只能在一張平面圖上。
+
+自動框選是草稿：以兩張實拍照片及其模擬變化（曝光、反光、模糊、斜拍）驗收，框出的約九成確實是房間，房間約找到六成；廁所（設備圖案切碎空間）與大空間常需手動補。斜拍照片拉正後長寬比可能略有誤差，請盡量正對告示牌、避開反光。偵測回歸測試在 [tests/test_floor_plan_detect.py](tests/test_floor_plan_detect.py)。
+
+既有資料庫套用 [平面圖編輯遷移](supabase/migrations/20261228000000_floor_plan_editor.sql)（新增照片欄位、寫入權限與 bucket）。也可用 owner 連線匯入 JSON（不加 `--apply` 只驗證）：
 
 ```powershell
-python -m scripts.import_floor_plans data/floor-plans.json --apply
+python -m scripts.import_floor_plans plans.json --apply
 ```
+
+批次停借會記下當初選的範圍（全校教室、指定系館或指定教室），停借列表與歷史照此顯示；既有資料庫須先套用 [停借範圍遷移](supabase/migrations/20261229000000_room_closure_scope.sql)，否則停借相關 API 會找不到欄位。之前建立的停借沒有範圍，前端依所含教室推斷。
 
 ## 在本機管理資料庫
 
@@ -133,14 +143,48 @@ python -m scripts.db migrate    # 依序套用 supabase/migrations/ 裡待套用
 
 ## 部署與維運
 
-前端獨立 npm ci／npm run build，再交付 build 產物。compose 的 FRONTEND_BUILD_DIR 可指定路徑，預設同層 `../frontend/build`；後端映像不包含前端原始碼、tests 或 secrets。
+正式環境放在一台 Linux 主機，經 Cloudflare Tunnel 對外，不開任何對外 port：
 
-後端 `.env` 設 ENVIRONMENT=production、DEMO_DATA=false、HTTPS FRONTEND_ORIGIN／SUPABASE_URL、受限 DB 連線、推播設定及 APP_DOMAIN；確認 DNS 與防火牆後執行：
-
-```powershell
-docker compose up --build -d
+```text
+瀏覽器 ─HTTPS→ Cloudflare ─Tunnel→ cloudflared（主機）─HTTP→ 127.0.0.1:1357
+  → web（Caddy：靜態前端、/api 轉發）→ api（Uvicorn＋推播 worker）→ Supabase
 ```
 
-Caddy 管理 TLS、HTTP redirect HTTPS 及 HSTS。API 只在私有 network，Uvicorn 只信任指定 Caddy proxy。SvelteKit build 產生精確 hash CSP；Caddy header 僅加入相容 document／framing 規則，新增 script-src／default-src header 須允許相同 bootstrap hashes。Docker、真憑證與 Google OAuth 仍須外部驗收。
+- 前端 repo 的 `Dockerfile` 打包前端並放進 Caddy；`deploy/Caddyfile` 只聽 HTTP，信任 cloudflared 帶來的 `X-Forwarded-Proto: https`，以 `CF-Connecting-IP` 作為使用者 IP 轉給 API。
+- `compose.yaml` 只把 web 綁在 `127.0.0.1:${HTTP_PORT}`（Docker 開的 port 會繞過 ufw，所以不綁 0.0.0.0）。Uvicorn 只信任 web 容器（172.28.0.2）的轉發 header。
+- 資料庫 CA 憑證由主機掛進容器，`.env` 裡的 `DATABASE_SSL_CA_FILE` 會被 compose 改成容器內路徑。
+
+### 上線步驟
+
+1. 前後端 repo clone 在同一層（或在 `.env` 設 `FRONTEND_DIR`）：
+
+   ```bash
+   git clone <frontend repo> Classroom_reservation_frontend
+   git clone <backend repo> Classroom_reservation_backend
+   ```
+
+2. 在後端 repo 建 `.env`（從 `.env.example` 複製），至少設定：`ENVIRONMENT=production`、`DEMO_DATA=false`、`FRONTEND_ORIGIN=https://<網域>`、`ENABLE_NOTIFICATION_WORKER=true`，以及資料庫、Supabase、推播金鑰。`.env` 不進 repo。
+3. 從 Supabase（Project Settings → Database → SSL Configuration）下載 CA 憑證，放到 `secrets/db-ca.crt`（或用 `DATABASE_CA_HOST_FILE` 指到別處）。
+4. Cloudflare Tunnel 加 Public Hostname：`<網域>` → `http://127.0.0.1:1357`；並對這個網域關掉 Rocket Loader 與 Email Address Obfuscation（會插入 script，被 CSP 擋掉）。
+5. Supabase → Authentication → URL Configuration：Site URL 設 `https://<網域>`，Redirect URLs 加 `https://<網域>/auth/callback`。
+6. 套用待套用的 migration（新版程式依賴新的資料表欄位，例如停借範圍）。這不在 compose 裡：在有開發環境的電腦上執行（Python 與後端套件、`.local/db.env` 的 owner 連線字串，`backup` 另需 Docker，見「在本機管理資料庫」），伺服器上不需要。先看 `status`，確認只會套到預期的新檔案（有些舊 migration 是手動套用、用 `baseline` 標記的）：
+
+   ```bash
+   python -m scripts.db status
+   python -m scripts.db backup
+   python -m scripts.db migrate
+   ```
+
+7. 啟動：
+
+   ```bash
+   docker compose up --build -d
+   docker compose ps          # api 要是 healthy
+   curl -sI http://127.0.0.1:1357/ | head -1
+   ```
+
+更新版本：兩個 repo 都 `git pull`，有新 migration 就先套用（步驟 6），再跑一次 `docker compose up --build -d`。
+
+經 Cloudflare 的請求若 100 秒內沒有回應會變成 524；平面圖照片辨識通常幾秒，主機很忙時才可能碰到。只能有一個 api 容器（推播 worker 在裡面）。
 
 GET /api/health 檢查 DB readiness；監控 5xx／409、API max／p95、pending outbox 年齡、push_dispatch_failed 與 push_emission_budget_exceeded。升級前備份 DB；回復應用映像不能自動回滾 SQL。正式唯讀 smoke 使用 HTTPS TEST_API_URL 與專用校園 Google borrower token，執行 `python -m scripts.verify_supabase`；仍須另跑 staging 100 人負載及實機推播。

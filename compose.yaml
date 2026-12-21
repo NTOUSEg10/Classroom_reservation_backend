@@ -1,3 +1,5 @@
+# Production stack behind Cloudflare Tunnel. cloudflared on the host forwards
+# https://<domain> to http://127.0.0.1:${HTTP_PORT}; nothing else is published.
 services:
   api:
     build:
@@ -6,6 +8,15 @@ services:
     env_file: .env
     environment:
       ENVIRONMENT: production
+      # The CA file is mounted below; the host path in .env does not exist here.
+      DATABASE_SSL_CA_FILE: /run/secrets/db-ca.crt
+    volumes:
+      - type: bind
+        source: ${DATABASE_CA_HOST_FILE:-./secrets/db-ca.crt}
+        target: /run/secrets/db-ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
     expose: ["8000"]
     networks:
@@ -23,32 +34,22 @@ services:
       timeout: 3s
       retries: 3
   web:
-    image: caddy:2.10.2-alpine
-    environment:
-      APP_DOMAIN: ${APP_DOMAIN:?Set the production hostname}
-    ports: ["80:80", "443:443"]
+    # The frontend repo holds the Dockerfile and Caddyfile; clone both repos
+    # side by side or set FRONTEND_DIR.
+    build:
+      context: ${FRONTEND_DIR:-../Classroom_reservation_frontend}
+    ports: ["127.0.0.1:${HTTP_PORT:-1357}:80"]
     networks:
       classroom:
+        # Uvicorn trusts forwarded headers only from this address.
         ipv4_address: 172.28.0.2
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - type: bind
-        source: ${FRONTEND_BUILD_DIR:-../frontend/build}
-        target: /srv
-        read_only: true
-        bind:
-          create_host_path: false
-      - caddy_data:/data
-      - caddy_config:/config
     depends_on:
       api:
         condition: service_healthy
     restart: unless-stopped
-volumes:
-  caddy_data:
-  caddy_config:
 networks:
   classroom:
     ipam:
       config:
         - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1

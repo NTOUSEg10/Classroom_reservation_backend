@@ -35,21 +35,6 @@ ContactPhone = Annotated[
 ]
 
 
-class Register(Input):
-    name: ContactName
-    phone: ContactPhone
-    department: str = Field(min_length=1, max_length=100)
-    institutional_id: str = Field(pattern=r"^[A-Za-z0-9]{6,16}$")
-
-    @field_validator("name", "phone", "department", "institutional_id")
-    @classmethod
-    def trim_required(cls, value):
-        value = value.strip()
-        if not value:
-            raise ValueError("欄位不可空白")
-        return value
-
-
 class AcademicAffiliation(Input):
     department: str
     program: str
@@ -68,6 +53,20 @@ class AcademicAffiliation(Input):
             raise ValueError("請選擇該系所提供的學制")
         elif self.year is None:
             raise ValueError("請填寫年級")
+        return self
+
+
+class Register(Input):
+    name: ContactName
+    phone: ContactPhone
+    institutional_id: str = Field(pattern=r"^[A-Za-z0-9]{6,16}$")
+    affiliation: AcademicAffiliation | None = None
+    department: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def require_affiliation_or_legacy_department(self) -> Self:
+        if (self.affiliation is None) == (self.department is None):
+            raise ValueError("請擇一提供系所／單位或完整的系所學制資料")
         return self
 
 
@@ -133,6 +132,36 @@ class BatchReject(BatchSelection):
 
 class UserChange(Input):
     suspended: bool
+
+
+class RoomCreate(Input):
+    """A classroom added by an admin; same limits as scripts/import_rooms.py."""
+
+    code: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+    name: str = Field(min_length=1, max_length=100)
+    building: str = Field(min_length=1, max_length=100)
+    floor: int = Field(ge=-20, le=100, strict=True)
+    # None: the school has not provided it yet.
+    capacity: int | None = Field(default=None, ge=1, le=1000, strict=True)
+    equipment: list[str] = Field(default_factory=list, max_length=20)
+    location_text: str = Field(min_length=1, max_length=1000)
+    active: bool = Field(default=True, strict=True)
+
+    @field_validator("code")
+    @classmethod
+    def upper_code(cls, value: str) -> str:
+        # Campus codes are upper case (INS203); floor plans match on them.
+        return value.upper()
+
+    @field_validator("equipment")
+    @classmethod
+    def valid_equipment(cls, value: list[str]) -> list[str]:
+        items = [item.strip() for item in value]
+        if len(set(items)) != len(items) or any(
+            not item or len(item) > 80 for item in items
+        ):
+            raise ValueError("設備名稱不可空白、重複或超過 80 字")
+        return items
 
 
 class RoomAvailabilityChange(Input):

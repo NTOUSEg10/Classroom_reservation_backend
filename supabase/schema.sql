@@ -184,6 +184,8 @@ GRANT UPDATE (name,phone,department,study_program,study_year,class_name,verified
   ON public.profiles TO ntou_backend;
 GRANT UPDATE ON public.reservations,public.violations,public.notifications TO ntou_backend;
 GRANT UPDATE(map_path,active) ON public.rooms TO ntou_backend;
+GRANT INSERT(code,name,building,floor,capacity,equipment,location_text,active)
+  ON public.rooms TO ntou_backend;
 GRANT DELETE ON public.push_subscriptions TO ntou_backend;
 GRANT USAGE,SELECT ON SEQUENCE public.audit_logs_id_seq TO ntou_backend;
 GRANT SELECT,INSERT,UPDATE,DELETE ON public.auth_rate_limits TO ntou_backend;
@@ -304,6 +306,22 @@ CREATE TABLE IF NOT EXISTS public.room_closures (
   cancelled_count integer NOT NULL DEFAULT 0
 );
 
+-- What a closure batch was set on (批次停借: 全校教室, 指定系館 or 指定教室),
+-- so the history names it as chosen; older batches leave it empty.
+ALTER TABLE public.room_closures
+  ADD COLUMN IF NOT EXISTS scope text,
+  ADD COLUMN IF NOT EXISTS scope_building text;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conname='room_closures_scope_check') THEN
+    ALTER TABLE public.room_closures ADD CONSTRAINT room_closures_scope_check CHECK (
+      (scope IS NULL OR scope IN ('all','building','rooms'))
+      AND CASE WHEN scope='building'
+        THEN length(btrim(scope_building)) BETWEEN 1 AND 120
+        ELSE scope_building IS NULL END
+    );
+  END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS public.room_closure_rooms (
   closure_id uuid NOT NULL REFERENCES public.room_closures(id),
   room_id uuid NOT NULL REFERENCES public.rooms(id),
@@ -361,6 +379,8 @@ CREATE TABLE IF NOT EXISTS public.floor_plans (
   shapes jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(shapes) = 'array'),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- The squared-up photo a plan was traced on (floor-plan-photos bucket).
+ALTER TABLE public.floor_plans ADD COLUMN IF NOT EXISTS photo uuid;
 
 CREATE TABLE IF NOT EXISTS public.room_plan_shapes (
   room_code text PRIMARY KEY CHECK (room_code ~ '^[A-Z0-9][A-Z0-9._-]{0,39}$'),
@@ -387,6 +407,6 @@ CREATE POLICY backend_access ON public.floor_plans TO ntou_backend
 DROP POLICY IF EXISTS backend_access ON public.room_plan_shapes;
 CREATE POLICY backend_access ON public.room_plan_shapes TO ntou_backend
   USING (true) WITH CHECK (true);
--- Read only for the app; plans are loaded with scripts/import_floor_plans.py.
-GRANT SELECT ON public.floor_plans,public.room_plan_shapes TO ntou_backend;
+-- Admins edit plans in the web editor; scripts/import_floor_plans.py also loads them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.floor_plans,public.room_plan_shapes TO ntou_backend;
 COMMIT;

@@ -47,12 +47,23 @@ async def test_google_identity_onboards_without_roster_or_auth_mutation(
         "profile": None,
     }
     assert (await api.get("/api/me", headers=headers)).status_code == 403
+    payload = onboarding_payload()
+    payload["affiliation"] = {
+        "department": payload.pop("department"),
+        "program": "學士班",
+        "year": 5,
+        "class_name": " 甲班 ",
+    }
     created = await api.post(
-        "/api/auth/register", headers=headers, json=onboarding_payload()
+        "/api/auth/register", headers=headers, json=payload
     )
     assert created.status_code == 201, created.text
     profile = created.json()
     assert profile["id"] == user["id"] and profile["email"] == user["email"]
+    assert profile["department"] == "資訊工程學系"
+    assert profile["study_program"] == "學士班"
+    assert profile["study_year"] == 5
+    assert profile["class_name"] == "甲班"
     assert (
         profile["role"] == "borrower"
         and profile["verified"]
@@ -973,12 +984,6 @@ async def test_borrower_cannot_call_any_admin_mutation_even_with_metadata_role(
             method, route, headers=headers, json=payload
         )
         assert response.status_code == 403, (route, response.text)
-    image = await api.post(
-        f"/api/admin/rooms/{ROOM_ID}/map",
-        headers=headers,
-        files={"file": ("fixture.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-    )
-    assert image.status_code == 403
 
 
 async def test_owner_history_cancel_and_notifications_do_not_leak(
@@ -1473,33 +1478,27 @@ async def test_pool_release_restores_role_and_cleans_session_state(pool, db):
     assert state["listeners"] == state["locks"] == 0
 
 
-async def test_storage_upload_accepts_safe_image_and_rejects_active_or_oversized_content(
+async def test_room_map_upload_is_gone_and_rooms_carry_no_map_fields(
     api, db, auth, admin
 ):
-    route = f"/api/admin/rooms/{ROOM_ID}/map"
-    headers = auth.headers(admin)
-    for filename, content, mime in [
-        ("bad.svg", b'<svg onload="alert(1)"></svg>', "image/svg+xml"),
-        ("fake.png", b"not a png", "image/png"),
-        ("large.png", b"\x89PNG\r\n\x1a\n" + bytes(2097152), "image/png"),
-    ]:
-        assert (
-            await api.post(
-                route,
-                headers=headers,
-                files={"file": (filename, content, mime)},
-            )
-        ).status_code == 422
-    # Fixture validates transport/ownership; production image decoding remains the Storage MIME gate.
-    image = b"\x89PNG\r\n\x1a\nfixture-test"
+    # Rooms show the campus map / floor plans; per-room images were dropped.
+    await db.execute(
+        "UPDATE rooms SET map_path='old/map.png' WHERE id=$1", ROOM_ID
+    )
     uploaded = await api.post(
-        route, headers=headers, files={"file": ("room.png", image, "image/png")}
+        f"/api/admin/rooms/{ROOM_ID}/map",
+        headers=auth.headers(admin),
+        files={"file": ("room.png", b"\x89PNG\r\n\x1a\n", "image/png")},
     )
-    assert uploaded.status_code == 200, uploaded.text
-    assert uploaded.json()["map_url"].startswith(
-        "https://fixture.supabase.co/storage/v1/object/sign/"
-    )
-    assert await db.fetchval("SELECT map_path FROM rooms WHERE id=$1", ROOM_ID)
+    assert uploaded.status_code in {404, 405}
+    for route, headers in [
+        ("/api/rooms", {}),
+        ("/api/admin/rooms", auth.headers(admin)),
+    ]:
+        listed = await api.get(route, headers=headers)
+        assert listed.status_code == 200, listed.text
+        for room in listed.json()["items"]:
+            assert not {"map_url", "map_path", "has_map"} & room.keys()
 
 
 async def test_day_schedules_for_every_room_match_each_room_schedule(
@@ -1532,6 +1531,34 @@ async def test_day_schedules_for_every_room_match_each_room_schedule(
         ('1151',$1,2,'08:10','09:00','B1234567','測試課程')""",
         code,
     )
+    # Two requests starting together, written in the opposite order to
+    # their ids: both answers must put them in the same order.
+    for request_id, who in [
+        ("ffffffff-ffff-4fff-bfff-ffffffffffff", borrower),
+        ("00000000-0000-4000-8000-000000000001", other_borrower),
+    ]:
+        await db.execute(
+            """INSERT INTO reservations(id,user_id,room_id,starts_at,ends_at,
+            purpose,attendees,mode,request_id)
+            VALUES($1,$2,$3,'2026-10-13T16:00:00+08:00',
+            '2026-10-13T17:00:00+08:00','同時開始',5,'scheduled',$1)""",
+            UUID(request_id),
+            UUID(who["id"]),
+            ROOM_ID,
+        )
+    closure = uuid4()
+    await db.execute(
+        """INSERT INTO room_closures(id,starts_at,ends_at,reason,created_at,created_by)
+        VALUES($1,'2026-10-13T18:00:00+08:00','2026-10-13T20:00:00+08:00',
+        '測試停借',now(),$2)""",
+        closure,
+        UUID(admin["id"]),
+    )
+    await db.execute(
+        "INSERT INTO room_closure_rooms(closure_id,room_id) VALUES($1,$2)",
+        closure,
+        ROOM_ID,
+    )
     hidden = await db.fetchval(
         "SELECT id FROM rooms WHERE id<>$1 ORDER BY code LIMIT 1", ROOM_ID
     )
@@ -1556,6 +1583,7 @@ async def test_day_schedules_for_every_room_match_each_room_schedule(
     mine = items[str(ROOM_ID)]
     assert {item["status"] for item in mine["items"]} == {"approved", "pending"}
     assert [course["title"] for course in mine["courses"]] == ["測試課程"]
+    assert [item["reason"] for item in mine["closures"]] == ["測試停借"]
     assert "user_id" not in batch.text and "purpose" not in batch.text
 
     week = {**day, "end": "2026-10-15T08:00:00+08:00"}
