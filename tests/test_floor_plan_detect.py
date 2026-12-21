@@ -17,11 +17,12 @@ FIXTURES = Path(__file__).parent / "fixtures" / "floor-plans"
 TRUTH = json.loads((FIXTURES / "truth.json").read_text(encoding="utf-8"))
 
 
-def on_plan(photo, tilt=None):
+def on_plan(photo, tilt=None, sign=True):
     """The squared-up plan and the traced shapes moved onto it.
 
     tilt: corner offsets (fractions of width/height) for a photo taken at an
-    angle, made by warping the real one.
+    angle, made by warping the real one. sign: whether the sign's edge must
+    be found (a photo taken close up has none).
     """
     image = detect.decode((FIXTURES / photo).read_bytes())
     before = np.eye(3)
@@ -34,7 +35,7 @@ def on_plan(photo, tilt=None):
             image, before, (width, height), borderValue=(70, 70, 70)
         )
     flat, matrix, found = detect.flatten(image)
-    assert found, f"{photo}: sign not found"
+    assert found or not sign, f"{photo}: sign not found"
     shapes = []
     for shape in TRUTH["photos"][photo]:
         x, y, w, h = shape["box"]
@@ -121,6 +122,40 @@ def test_grab_returns_the_clicked_room():
     assert iou(room["quad"], grabbed) >= 0.7
 
 
+# Each kind of sign: the old drawn one, and the newer printed one with thin
+# grey lines on speckled board (taken close up, so no sign edge).
+GRAB_PHOTOS = ["eng2a-2f.jpg", "ecg-1f.jpg", "ecg-4f.jpg"]
+
+
+@pytest.mark.parametrize("photo", GRAB_PHOTOS)
+def test_grab_finds_each_room_clicked_where_its_number_is(photo):
+    flat, shapes = on_plan(photo, sign=False)
+    rooms = [s for s in shapes if s["kind"] == "room" and s["enclosed"]]
+    missed = []
+    for room in rooms:
+        grabbed = detect.grab(flat, *room["quad"].mean(0))
+        if grabbed is None or iou(room["quad"], grabbed) < 0.5:
+            missed.append(room["label"])
+    # 212A and 212B on eng2a-2f share one drawn room: grabbed as one.
+    assert len(missed) <= 2, f"{photo}: missed {missed}"
+
+
+@pytest.mark.parametrize("photo", GRAB_PHOTOS)
+def test_grab_gives_a_room_or_nothing_never_a_sliver(photo):
+    flat, _ = on_plan(photo, sign=False)
+    height, width = flat.shape[:2]
+    step = width // 12
+    for y in range(step // 2, height, step):
+        for x in range(step // 2, width, step):
+            grabbed = detect.grab(flat, x, y)
+            if grabbed is None:
+                continue
+            (x0, y0), _, (x1, y1), _ = grabbed
+            w, h = x1 - x0, y1 - y0
+            assert w * h >= detect.PARAMS["amin"] * width * height, (x, y)
+            assert max(w, h) <= detect.PARAMS["max_aspect"] * min(w, h), (x, y)
+
+
 def test_grab_outside_the_plan_finds_nothing():
     flat, _ = on_plan("eng2a-2f.jpg")
     height, width = flat.shape[:2]
@@ -191,6 +226,35 @@ def test_suggests_a_crop_around_the_building(photo):
     # ... but the legend and title block below are not.
     assert w * h < 0.75 * width * height
     assert y + h < 0.9 * height
+
+
+@pytest.mark.parametrize(
+    "photo",
+    # eng2a-1f: glare breaks the walls up and the bold "1F平面圖" title is
+    # the largest drawing left; ecg-4f: taken close up.
+    ["ecg-4f.jpg", "eng2a-1f.jpg"],
+)
+def test_suggests_no_crop_rather_than_one_cutting_rooms_off(photo):
+    flat, shapes = on_plan(photo, sign=False)
+    extent = detect.building_extent(flat)
+    if extent is None:
+        return  # the editor shows the whole photo
+    x, y, w, h = extent
+    for shape in shapes:
+        (x0, y0), _, (x1, y1), _ = shape["quad"]
+        assert x - 2 <= x0 and x1 <= x + w + 2, shape["label"]
+        assert y - 2 <= y0 and y1 <= y + h + 2, shape["label"]
+
+
+def test_never_takes_the_building_outline_for_the_sign():
+    # ecg-2f: the board's own edge is not found, but the building's outer
+    # wall is a big pale rectangle too; cutting along it lost the top rooms.
+    flat, shapes = on_plan("ecg-2f.jpg", sign=False)
+    height, width = flat.shape[:2]
+    for shape in shapes:
+        (x0, y0), _, (x1, y1), _ = shape["quad"]
+        assert x0 >= 0 and y0 >= 0, shape["label"]
+        assert x1 <= width and y1 <= height, shape["label"]
 
 
 def sign_corners(image):

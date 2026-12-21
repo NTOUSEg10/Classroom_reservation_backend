@@ -4,6 +4,11 @@ The admin floor-plan editor starts from a phone photo: ``prepare`` squares the
 sign up (perspective) and proposes room rectangles; ``grab`` finds the one
 room around a clicked point. Everything is drafted for a person to correct.
 
+``grab`` was tuned apart (SE_project/原型_地圖/tune/grab), on clicks at each
+room's number on those photos and on the newer printed signs (ECG 2F-9F,
+B1), whose thin grey lines on speckled board ``open_space`` breaks into
+slivers.
+
 Parameters were tuned on augmented copies (exposure, glare, blur, tilt, ...)
 of the INS/EE2 2F and ECG 1F photos, preferring few wrong boxes over many
 found ones (SE_project/原型_地圖/tune). Pixel sizes below assume the
@@ -38,6 +43,11 @@ PARAMS = {
     # together, as a share of the photo's width; a room or the building
     # outline lies much further in.
     "frame_hug": 0.08,
+    # A sign's border has a blank margin inside on some side; the building's
+    # outer wall has rooms against it all round. Ink share of the band just
+    # inside each side (signs: at most 0.044 on their emptiest side,
+    # building outlines: 0.09 and up).
+    "frame_margin": 0.06,
     "room_paper": 0.8,
     "max_aspect": 6,
     # Share of a room's outline on drawn walls, not on gaps sealed shut:
@@ -47,6 +57,17 @@ PARAMS = {
 # Clicking a room whose door gap joins it to the corridor: seal wider gaps
 # step by step until the clicked area is closed off.
 GRAB_CLOSE = (4, 6, 8, 11)
+# Filling the clicked room on the drawing's own thin lines, text taken out.
+FILL = {
+    "block": 0.04,  # threshold window, share of the width
+    "C": 6,
+    "sat": 70,  # colour: this much more saturated than the paper
+    "speck": 0.00002,  # ink smaller than this share of the plan is dust
+    "text": 0.025,  # ink no wider or taller than this share is text
+    # Door gaps sealed step by step, in thousandths of the width.
+    "seals": (0, 4, 7, 10, 14),
+    "fill": 0.5,
+}
 
 Quad = list[list[float]]
 
@@ -119,6 +140,34 @@ def hugs(inner: np.ndarray, outer: np.ndarray, reach: float) -> bool:
     ) and bool(np.linalg.norm(inner - outer, axis=1).max() <= reach)
 
 
+def crowded_inside(image: np.ndarray, quad: np.ndarray) -> bool:
+    """Whether drawing runs up against every side of quad, as it does
+    inside the building's outer wall but not inside a sign's border."""
+    tl, tr, br, bl = quad
+    width = int(max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl)))
+    height = int(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr)))
+    if width < 100 or height < 100:
+        return False
+    matrix = cv2.getPerspectiveTransform(
+        quad, np.float32([[0, 0], [width, 0], [width, height], [0, height]])
+    )
+    gray = cv2.cvtColor(
+        cv2.warpPerspective(image, matrix, (width, height)), cv2.COLOR_BGR2GRAY
+    )
+    ink = cv2.adaptiveThreshold(
+        gray, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 12
+    )
+    # Past the border line itself, before the drawing a sign's margin keeps.
+    near, far = int(0.012 * width), int(0.035 * width)
+    sides = [
+        ink[near:far, far : width - far],
+        ink[height - far : height - near, far : width - far],
+        ink[far : height - far, near:far],
+        ink[far : height - far, width - far : width - near],
+    ]
+    return min(float(side.mean()) for side in sides) > PARAMS["frame_margin"]
+
+
 def find_frame(image: np.ndarray) -> np.ndarray | None:
     """Corners (tl, tr, br, bl) of the sign: the printed border, innermost
     of the nested, mostly-white quads around the drawing."""
@@ -151,6 +200,8 @@ def find_frame(image: np.ndarray) -> np.ndarray | None:
         if share < PARAMS["frame_paper"]:
             continue  # wall tiles or a window, not the sign
         quad = order_corners(approx.reshape(4, 2).astype(np.float32))
+        if crowded_inside(image, quad):
+            continue  # the building's outline, not the sign
         frames.append((quad, share))
     if not frames:
         return None
@@ -283,9 +334,14 @@ def detect_rooms(flat: np.ndarray) -> list[Quad]:
     return sorted(rooms, key=lambda q: (q[0][1], q[0][0]))
 
 
-def building_extent(flat: np.ndarray) -> list[int] | None:
+def building_extent(
+    flat: np.ndarray, rooms: list[Quad] | None = None
+) -> list[int] | None:
     """[x, y, w, h] around the building: its walls are one connected
-    drawing, unlike the title, legend and the sign's own border."""
+    drawing, unlike the title, legend and the sign's own border. None when
+    that drawing is not where the rooms are: glare breaks thin walls up and
+    a bold title can be the largest piece left; the whole photo is better
+    than a crop around the title."""
     _, _, _, _, lines = open_space(flat, PARAMS["close_m"])
     height, width = flat.shape[:2]
     count, _, stats, _ = cv2.connectedComponentsWithStats(lines, connectivity=8)
@@ -299,6 +355,15 @@ def building_extent(flat: np.ndarray) -> list[int] | None:
     if best is None:
         return None
     x, y, w, h, _ = (int(v) for v in stats[best])
+    rooms = detect_rooms(flat) if rooms is None else rooms
+    inside = [
+        q
+        for q in rooms
+        if x <= (q[0][0] + q[2][0]) / 2 <= x + w
+        and y <= (q[0][1] + q[2][1]) / 2 <= y + h
+    ]
+    if len(inside) < 2 or len(inside) < 0.6 * len(rooms):
+        return None
     margin = int(0.02 * max(width, height))
     left, top = max(0, x - margin), max(0, y - margin)
     right = min(width, x + w + margin)
@@ -312,15 +377,123 @@ def prepare(
     """Decode, square up and draft: (plan image, sign found, rooms,
     building extent)."""
     flat, _, found = flatten(decode(content))
-    return flat, found, detect_rooms(flat), building_extent(flat)
+    rooms = detect_rooms(flat)
+    return flat, found, rooms, building_extent(flat, rooms)
+
+
+def room_sized(quad: Quad | None, shape) -> Quad | None:
+    """quad if it can be a room: not a sliver of a stair or a cut-off strip."""
+    if quad is None:
+        return None
+    (x0, y0), _, (x1, y1), _ = quad
+    w, h = x1 - x0, y1 - y0
+    if w * h < shape[0] * shape[1] * PARAMS["amin"]:
+        return None
+    if max(w, h) > PARAMS["max_aspect"] * min(w, h):
+        return None
+    return quad
+
+
+def ink(flat: np.ndarray) -> np.ndarray:
+    """The drawing's lines, thin as drawn, without text, symbols or dust."""
+    hsv = cv2.cvtColor(flat, cv2.COLOR_BGR2HSV)
+    # Coloured marks are not walls; a warm light tints the whole sign, so
+    # colour is measured against the paper's own.
+    sat = hsv[..., 1].astype(np.int16)
+    colour = (sat > np.median(sat) + FILL["sat"]) & (hsv[..., 2] > 60)
+    gray = cv2.cvtColor(flat, cv2.COLOR_BGR2GRAY)
+    gray[colour] = 255
+    height, width = gray.shape
+    lines = cv2.adaptiveThreshold(
+        gray,
+        255,
+        cv2.ADAPTIVE_THRESH_MEAN_C,
+        cv2.THRESH_BINARY_INV,
+        int(width * FILL["block"]) | 1,
+        FILL["C"],
+    )
+    lines = cv2.dilate(lines, np.ones((3, 3), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        lines, connectivity=8
+    )
+    # Room numbers, their frames and icons stand alone; walls join up.
+    small = np.maximum(stats[:, 2], stats[:, 3]) < width * FILL["text"]
+    dust = stats[:, 4] < height * width * FILL["speck"]
+    drop = small | dust
+    drop[0] = False
+    lines[drop[labels]] = 0
+    return lines
+
+
+def fill_room(flat: np.ndarray, col: int, row: int) -> Quad | None:
+    """The room around (col, row), filled within the drawn lines."""
+    lines = ink(flat)
+    height, width = lines.shape
+    area = width * height
+    reach = max(3, width // 200)  # a click on a line counts for its side
+    for seal in FILL["seals"]:
+        sealed = lines
+        if seal:
+            size = max(1, width * seal // 1000)
+            for kernel in ((size, 1), (1, size)):
+                sealed = cv2.morphologyEx(
+                    sealed,
+                    cv2.MORPH_CLOSE,
+                    cv2.getStructuringElement(cv2.MORPH_RECT, kernel),
+                )
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cv2.bitwise_not(sealed), connectivity=4
+        )
+        window = labels[
+            max(0, row - reach) : row + reach + 1,
+            max(0, col - reach) : col + reach + 1,
+        ]
+        found = np.bincount(window[window > 0].ravel(), minlength=count)
+        if not found.any():
+            continue
+        i = int(found.argmax())
+        x0, y0, w, h, a = stats[i]
+        if touches_edge(stats[i], lines.shape) or a > area * PARAMS["amax"]:
+            continue  # leaks out of the room; seal wider gaps and retry
+        if a / (w * h) < FILL["fill"]:
+            return None
+        return box(x0, y0, w, h)
+    return None
 
 
 def grab(flat: np.ndarray, x: float, y: float) -> Quad | None:
-    """The room around (x, y) in plan pixels, or None when it is not closed."""
+    """The room around (x, y) in plan pixels, or None when no room-sized
+    area is closed off there."""
     height, width = flat.shape[:2]
     col, row = int(x), int(y)
     if not (0 <= col < width and 0 <= row < height):
         return None
+    filled = room_sized(fill_room(flat, col, row), flat.shape)
+    sealed = room_sized(grab_sealed(flat, col, row), flat.shape)
+    # The same room both ways: give the walls' box, as the drafts have, so
+    # a click on a drafted room finds that box rather than a near twin.
+    if filled is None or (
+        sealed is not None and overlap(filled, sealed) >= 0.7
+    ):
+        return sealed
+    return filled
+
+
+def overlap(a: Quad, b: Quad) -> float:
+    """Intersection over union of two upright boxes."""
+    (ax0, ay0), _, (ax1, ay1), _ = a
+    (bx0, by0), _, (bx1, by1), _ = b
+    w = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    h = max(0.0, min(ay1, by1) - max(ay0, by0))
+    inter = w * h
+    union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter
+    return inter / union if union else 0.0
+
+
+def grab_sealed(flat: np.ndarray, col: int, row: int) -> Quad | None:
+    """The room around (col, row) in the thickened walls ``open_space``
+    draws: holds up where glare has worn a thin line away."""
+    height, width = flat.shape[:2]
     area = width * height
     for close_m in GRAB_CLOSE:
         count, labels, stats, k, _ = open_space(flat, close_m)
