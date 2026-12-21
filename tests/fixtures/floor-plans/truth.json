@@ -268,6 +268,198 @@
         "box": [1690, 900, 230, 230],
         "enclosed": true
       }
+    ],
+    "ecg-4f.jpg": [
+      {
+        "kind": "room",
+        "label": "A408",
+        "box": [125, 580, 185, 150],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A407",
+        "box": [315, 585, 175, 130],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A401",
+        "box": [600, 575, 180, 145],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A402",
+        "box": [785, 575, 55, 145],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A403",
+        "box": [845, 575, 50, 145],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A410",
+        "box": [1010, 585, 180, 135],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A413",
+        "box": [130, 735, 140, 60],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A409",
+        "box": [125, 800, 140, 165],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A404",
+        "box": [605, 785, 95, 95],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A405",
+        "box": [700, 785, 105, 95],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A406",
+        "box": [805, 785, 90, 95],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A412",
+        "box": [1085, 845, 100, 105],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A411",
+        "box": [1265, 595, 200, 365],
+        "enclosed": true
+      }
+    ],
+    "eng2a-1f.jpg": [
+      {
+        "kind": "room",
+        "label": "110B",
+        "box": [277, 462, 80, 110],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "110A",
+        "box": [357, 465, 76, 105],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "112",
+        "box": [437, 465, 101, 105],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "114B",
+        "box": [538, 465, 84, 105],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "114A",
+        "box": [622, 465, 83, 105],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "116",
+        "box": [917, 437, 388, 139],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "101",
+        "box": [293, 625, 197, 163],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "105",
+        "box": [490, 625, 215, 163],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "107",
+        "box": [911, 628, 203, 138],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "109",
+        "box": [1114, 628, 215, 138],
+        "enclosed": true
+      }
+    ],
+    "ecg-2f.jpg": [
+      {
+        "kind": "room",
+        "label": "A202",
+        "box": [165, 505, 140, 150],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A201",
+        "box": [365, 525, 165, 125],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A204",
+        "box": [1045, 520, 155, 130],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A205",
+        "box": [1265, 500, 190, 150],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A207",
+        "box": [165, 665, 140, 50],
+        "enclosed": true
+      },
+      {
+        "kind": "room",
+        "label": "A203",
+        "box": [165, 725, 140, 165],
+        "enclosed": true
+      },
+      {
+        "kind": "space",
+        "label": "陽台",
+        "box": [200, 455, 90, 45],
+        "enclosed": true
+      },
+      {
+        "kind": "space",
+        "label": "陽台",
+        "box": [1090, 455, 95, 45],
+        "enclosed": true
+      }
     ]
   }
 }
