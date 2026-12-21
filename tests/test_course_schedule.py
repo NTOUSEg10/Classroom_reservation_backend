@@ -220,3 +220,54 @@ async def test_adjacent_periods_share_a_block_across_the_short_break(
             "title": title,
         }
     ]
+
+
+async def test_sync_reports_what_changed_and_which_codes_found_no_room(
+    api, db, admin, auth, monkeypatch
+):
+    await db.execute("UPDATE rooms SET code='BOH101' WHERE id=$1", ROOM_ID)
+    kept = CourseSlot("BOH101", 1, 1, "B1234567", "資料結構")
+    moved = CourseSlot("ZZZ999", 2, 3, "B7654321", "線性代數")
+    download = AsyncMock(
+        side_effect=[
+            CourseSnapshot(
+                (
+                    kept,
+                    moved,
+                    CourseSlot("ZZZ999", 2, 4, "B7654321", "線性代數"),
+                    CourseSlot("YYY888", 3, 1, "B1111111", "微積分"),
+                ),
+                0,
+            ),
+            CourseSnapshot(
+                (
+                    kept,
+                    moved,
+                    # 2/4 moved to 2/5; 微積分 dropped; a new course added.
+                    CourseSlot("ZZZ999", 2, 5, "B7654321", "線性代數"),
+                    CourseSlot("BOH101", 4, 2, "B2222222", "演算法"),
+                ),
+                0,
+            ),
+        ]
+    )
+    monkeypatch.setattr(main, "fetch_courses", download)
+    headers = auth.headers(admin)
+
+    first = (await api.post(SYNC, headers=headers, json=TERM)).json()
+    assert (first["added"], first["removed"], first["unchanged"]) == (4, 0, 0)
+    assert first["unmatched_rooms"] == 2
+    # Most periods first, so the codes that block the most come up top.
+    assert first["unmatched_codes"] == [
+        {"code": "ZZZ999", "slots": 2},
+        {"code": "YYY888", "slots": 1},
+    ]
+
+    second = (await api.post(SYNC, headers=headers, json=TERM)).json()
+    assert (second["added"], second["removed"], second["unchanged"]) == (
+        2,
+        2,
+        2,
+    )
+    assert second["unmatched_codes"] == [{"code": "ZZZ999", "slots": 2}]
+    assert second["slots"] == 4

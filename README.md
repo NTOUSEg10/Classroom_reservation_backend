@@ -167,11 +167,11 @@ python -m scripts.db migrate    # 依序套用 supabase/migrations/ 裡待套用
 3. 從 Supabase（Project Settings → Database → SSL Configuration）下載 CA 憑證，放到 `secrets/db-ca.crt`（或用 `DATABASE_CA_HOST_FILE` 指到別處）。
 4. Cloudflare Tunnel 加 Public Hostname：`<網域>` → `http://127.0.0.1:1357`；並對這個網域關掉 Rocket Loader 與 Email Address Obfuscation（會插入 script，被 CSP 擋掉）。
 5. Supabase → Authentication → URL Configuration：Site URL 設 `https://<網域>`，Redirect URLs 加 `https://<網域>/auth/callback`。
-6. 先備份並套用待套用的 migration（新版程式依賴新的資料表欄位，例如停借範圍）：
+6. 套用待套用的 migration（新版程式依賴新的資料表欄位，例如停借範圍）。這不在 compose 裡：在有開發環境的電腦上執行（Python 與後端套件、`.local/db.env` 的 owner 連線字串，`backup` 另需 Docker，見「在本機管理資料庫」），伺服器上不需要。先看 `status`，確認只會套到預期的新檔案（有些舊 migration 是手動套用、用 `baseline` 標記的）：
 
    ```bash
-   python -m scripts.db backup
    python -m scripts.db status
+   python -m scripts.db backup
    python -m scripts.db migrate
    ```
 

@@ -60,6 +60,20 @@ async def publish_courses(
             sorted(set(data.excluded_dates)),
             now,
         )
+        # Each sync replaces the whole term; what it changed is told apart
+        # from the rows the term held, so a resync shows whether it did any.
+        before = {
+            tuple(row)
+            for row in await conn.fetch(
+                """SELECT room_code,weekday,starts,ends,code,title
+                   FROM course_schedule_slots WHERE term=$1""",
+                data.term,
+            )
+        }
+        after = {
+            (s.room_code, s.weekday, *PERIODS[s.period], s.code, s.title)
+            for s in snapshot.slots
+        }
         await conn.execute(
             "DELETE FROM course_schedule_slots WHERE term=$1", data.term
         )
@@ -76,11 +90,15 @@ async def publish_courses(
             [s.code for s in snapshot.slots],
             [s.title for s in snapshot.slots],
         )
-        unmatched = await conn.fetchval(
-            """SELECT count(DISTINCT s.room_code) FROM course_schedule_slots s
+        # Codes no room carries: kept all the same (a room given the code
+        # later is blocked at once), but listed so the admin can fix them.
+        unmatched = await conn.fetch(
+            """SELECT s.room_code AS code,count(*)::int AS slots
+               FROM course_schedule_slots s
                WHERE s.term=$1 AND NOT EXISTS(
                  SELECT 1 FROM rooms WHERE upper(btrim(rooms.code))=s.room_code
-               )""",
+               )
+               GROUP BY s.room_code ORDER BY count(*) DESC,s.room_code""",
             data.term,
         )
         conflicts = await conn.fetchval(
@@ -96,7 +114,11 @@ async def publish_courses(
     return {
         "term": data.term,
         "slots": len(snapshot.slots),
-        "unmatched_rooms": unmatched,
+        "added": len(after - before),
+        "removed": len(before - after),
+        "unchanged": len(after & before),
+        "unmatched_rooms": len(unmatched),
+        "unmatched_codes": [dict(row) for row in unmatched],
         "skipped": snapshot.skipped,
         "conflicts": conflicts,
         "synced_at": now,
