@@ -2,7 +2,12 @@ from datetime import datetime
 from unittest.mock import AsyncMock
 
 from app import main
-from app.course_source import CourseSlot, CourseSnapshot, CourseTermUnavailable
+from app.course_source import (
+    CourseSlot,
+    CourseSnapshot,
+    CourseSourceError,
+    CourseTermUnavailable,
+)
 from tests.harness import ROOM_ID, ROOT, booking_payload
 
 
@@ -13,6 +18,22 @@ TERM = {
     "last_day": "2027-06-11",
     "excluded_dates": ["2027-03-01"],
 }
+
+
+async def test_only_admin_can_read_published_term_and_source_errors_are_visible(
+    api, admin, borrower, auth, monkeypatch
+):
+    lookup = AsyncMock(side_effect=["1152", CourseSourceError()])
+    monkeypatch.setattr(main, "current_course_term", lookup)
+    url = "/api/admin/rooms/course-schedule/term"
+    assert (
+        await api.get(url, headers=auth.headers(borrower))
+    ).status_code == 403
+    lookup.assert_not_awaited()
+    current = await api.get(url, headers=auth.headers(admin))
+    assert current.json() == {"term": "1152"}
+    unavailable = await api.get(url, headers=auth.headers(admin))
+    assert unavailable.status_code == 502
 
 
 async def test_admin_syncs_an_empty_term_before_matching_classrooms(

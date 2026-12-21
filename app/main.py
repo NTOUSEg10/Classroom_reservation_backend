@@ -52,6 +52,7 @@ from .course_schedule import (
 from .course_source import (
     CourseSourceError,
     CourseTermUnavailable,
+    current_course_term,
     fetch_courses,
 )
 from .database import (
@@ -1811,6 +1812,15 @@ def create_app(
                 )
         return {"released_count": len(released)}
 
+    @app.get("/api/admin/rooms/course-schedule/term")
+    async def course_schedule_term(user=Depends(current_admin)):
+        try:
+            return {"term": await current_course_term()}
+        except CourseSourceError as cause:
+            raise HTTPException(
+                502, "無法讀取海大目前公開的學期，請稍後重試。"
+            ) from cause
+
     @app.post("/api/admin/rooms/course-schedule/sync")
     async def sync_course_schedule(
         data: CourseScheduleSync, user=Depends(current_admin)
@@ -1827,7 +1837,8 @@ def create_app(
                 )
             except CourseTermUnavailable as cause:
                 raise HTTPException(
-                    409, "海大尚未提供這個學期可用的教室課表。"
+                    409,
+                    "海大公開的學期已變更，或尚無可用課表。請重新開啟同步視窗確認。",
                 ) from cause
             except CourseSourceError as cause:
                 raise HTTPException(
