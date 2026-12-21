@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -149,7 +150,7 @@ async def test_room_created_paused_stays_hidden(api, auth, admin):
         {"capacity": 1001},
         {"equipment": ["投影機", "投影機"]},
         {"equipment": [""]},
-        {"location_text": ""},
+        {"location_text": "x" * 1001},
         {"latitude": 25.15},
     ],
 )
@@ -268,3 +269,51 @@ async def test_room_without_capacity_is_listed_and_bookable(
         json=booking_payload(attendees=300),
     )
     assert booked.status_code == 201, booked.text
+
+
+async def test_room_location_is_optional(api, auth, admin):
+    room = dict(new_room())
+    del room["location_text"]
+    created = await api.post(
+        "/api/admin/rooms", headers=auth.headers(admin), json=room
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["location_text"] == ""
+    blank = await api.post(
+        "/api/admin/rooms",
+        headers=auth.headers(admin),
+        json=new_room(code="INS204", location_text="   "),
+    )
+    assert blank.status_code == 201, blank.text
+    assert blank.json()["location_text"] == ""
+
+
+async def test_migration_clears_locations_guessed_from_the_timetable(db):
+    migration = (
+        Path(__file__).resolve().parents[1]
+        / "supabase/migrations/20261230000000_clear_guessed_locations.sql"
+    )
+    rows = {
+        "ECG109": "電資暨綜合教學大樓 1 樓（依 1151 課表教室代碼 ECG109 推定，未經校方確認）",
+        "ADM002": "行政大樓 樓層未確認（依 1151 課表教室代碼 ADM002 推定，未經校方確認）",
+        "INS203": "資工系館二樓，電梯出來右轉。",
+    }
+    for code, text in rows.items():
+        await db.execute(
+            """INSERT INTO rooms(code,name,building,floor,location_text)
+               VALUES($1,$1,'測試館',1,$2)""",
+            code,
+            text,
+        )
+    await db.execute(migration.read_text(encoding="utf-8"))
+    found = dict(
+        await db.fetch(
+            "SELECT code,location_text FROM rooms WHERE code=ANY($1)",
+            list(rows),
+        )
+    )
+    assert found == {
+        "ECG109": "",
+        "ADM002": "樓層未確認",
+        "INS203": "資工系館二樓，電梯出來右轉。",
+    }

@@ -89,7 +89,6 @@ def test_module_command_works_without_credentials(tmp_path):
         {"building": ""},
         {"code": "../ROOM"},
         {"code": "x" * 41},
-        {"location_text": ""},
         {"location_text": "x" * 1001},
         {"location_text": "private-row\x00"},
         {"capacity": "0"},

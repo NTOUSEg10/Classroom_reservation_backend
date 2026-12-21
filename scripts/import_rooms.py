@@ -58,7 +58,8 @@ class RoomRow(BaseModel):
     longitude: float | None = Field(ge=-180, le=180, allow_inf_nan=False)
     map_x: float | None = Field(ge=0, le=100, allow_inf_nan=False)
     map_y: float | None = Field(ge=0, le=100, allow_inf_nan=False)
-    location_text: str = Field(min_length=1, max_length=1000)
+    # Optional: the room page shows the building and floor anyway.
+    location_text: str = Field(max_length=1000)
     location_verified: bool
     active: bool
 
