@@ -11,3 +11,5 @@ tests
 reports
 docs
 secrets
+.wrangler
+.dev.vars*

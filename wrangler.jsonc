@@ -1,0 +1,39 @@
+{
+  // Runs the API (deploy/Dockerfile) on Cloudflare Containers.
+  "name": "ntou-room-api",
+  "main": "deploy/worker.js",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  // Reached through the frontend Worker or a Workers Route, not directly.
+  "workers_dev": false,
+  "containers": [
+    {
+      "class_name": "ApiContainer",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "api": { "dockerfile": "./deploy/Dockerfile", "build_context": "." },
+      },
+    },
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "API", "class_name": "ApiContainer" }],
+  },
+  "exports": {
+    "ApiContainer": { "type": "durable-object", "storage": "sqlite" },
+  },
+  "version_metadata": { "binding": "VERSION" },
+  // Keeps the container up: email, push and expiry jobs run inside it.
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "ENVIRONMENT": "production",
+    "DEMO_DATA": "false",
+    "FRONTEND_ORIGIN": "https://ntou-room.farawaypi.com",
+    "POOL_MAX_SIZE": "10",
+    // Only one deployment may run the jobs: set "false" before starting rchome.
+    "ENABLE_NOTIFICATION_WORKER": "true",
+    "PUSH_DISPATCH_ENABLED": "true",
+  },
+  // Secrets (wrangler secret bulk): DATABASE_URL, DATABASE_CA, SUPABASE_URL,
+  // SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY, VAPID_PUBLIC_KEY,
+  // DISPATCH_SECRET, RESEND_API_KEY, RESEND_FROM_EMAIL
+}

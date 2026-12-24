@@ -15,3 +15,5 @@ tests/artifacts/*.png
 tests/artifacts/*.webm
 tests/artifacts/*.zip
 secrets/
+.wrangler/
+.dev.vars*
